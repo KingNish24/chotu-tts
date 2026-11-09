@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+.eggs/
+htmlcov/
+.coverage
+
+# Model weights, audio & binary artifacts
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.onnx.data
+*.wav
+*.flac
+*.mp3
+*.pcm
+*.bin
+
+# Web / JS
+web/node_modules/
+web/dist/
+web/.vite/
+
+# Environment & secrets
+.env
+.env.*
+*.key
+*.pem
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

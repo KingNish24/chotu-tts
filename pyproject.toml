@@ -1,0 +1,73 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "chotu-tts"
+version = "0.5.0"
+description = "Sub-2 MB streaming neural text-to-speech with zero-shot voice cloning (v0.1–v0.5)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [
+    { name = "Nishith Jain", email = "kingnish24@gmail.com" },
+]
+keywords = ["tts", "text-to-speech", "onnx", "streaming", "voice-cloning", "wasm", "edge-ai"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.24",
+    "onnxruntime>=1.18",
+    "huggingface-hub>=0.24",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch>=2.2",
+    "scipy>=1.11",
+    "soundfile>=0.12",
+]
+export = [
+    "torch>=2.2",
+    "onnx>=1.16",
+    "onnxruntime>=1.18",
+]
+g2p = [
+    "misaki>=0.7",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+chotu-tts = "chotu_tts.cli:main"
+
+[project.urls]
+Homepage = "https://huggingface.co/spaces/KingNish/Chotu-TTS"
+Models = "https://huggingface.co/KingNish/Chotu-TTS-v0.5"
+
+[tool.hatch.build.targets.wheel]
+packages = ["chotu_tts"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
