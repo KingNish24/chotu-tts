@@ -1,0 +1,167 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    color-scheme: dark;
+    background-color: #07090b;
+    color: #f3f1ec;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* High-contrast themed selection & caret from the studio palette */
+  ::selection {
+    background-color: rgba(45, 212, 191, 0.25);
+    color: #f3f1ec;
+  }
+
+  textarea,
+  input {
+    caret-color: #2dd4bf;
+  }
+
+  /* One consistent, high-contrast focus ring across all controls */
+  :focus-visible {
+    outline: 2px solid #2dd4bf;
+    outline-offset: 2px;
+  }
+
+  /* Instant pointer-down response (Apple HIG tactile feedback) */
+  button,
+  .apple-press {
+    transition:
+      transform 120ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease,
+      opacity 140ms ease;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button:not(:disabled):active,
+  .apple-press:not(:disabled):active {
+    transform: scale(0.97);
+  }
+
+  /* Optical tracking & tabular numerals */
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .track-display {
+    letter-spacing: -0.025em;
+  }
+
+  .track-body {
+    letter-spacing: -0.011em;
+  }
+
+  .track-caption {
+    letter-spacing: 0.04em;
+  }
+
+  /* Custom scrollbars matched to the recessed dark surface */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #242d35 #080b0e;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: #080b0e;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: #242d35;
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: #2dd4bf;
+  }
+
+  /* Smooth 1:1 pill-geometry range slider for studio controls */
+  input[type="range"].studio-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    background: transparent;
+    cursor: pointer;
+    touch-action: pan-y;
+  }
+
+  input[type="range"].studio-slider::-webkit-slider-runnable-track {
+    height: 4px;
+    background: #1e262d;
+    border-radius: 9999px;
+  }
+
+  input[type="range"].studio-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    background: #2dd4bf;
+    border: 2px solid #07090b;
+    border-radius: 9999px;
+    margin-top: -5px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    transition:
+      background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  input[type="range"].studio-slider:hover::-webkit-slider-thumb {
+    background: #5eead4;
+  }
+
+  input[type="range"].studio-slider:active::-webkit-slider-thumb {
+    transform: scale(1.12);
+    background: #5eead4;
+  }
+
+  input[type="range"].studio-slider::-moz-range-track {
+    height: 4px;
+    background: #1e262d;
+    border-radius: 9999px;
+  }
+
+  input[type="range"].studio-slider::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    background: #2dd4bf;
+    border: 2px solid #07090b;
+    border-radius: 9999px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    transition:
+      background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  input[type="range"].studio-slider:hover::-moz-range-thumb {
+    background: #5eead4;
+  }
+
+  input[type="range"].studio-slider:active::-moz-range-thumb {
+    transform: scale(1.12);
+    background: #5eead4;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.001ms !important;
+      animation-iteration-count: 1 !important;
+      transition-property: opacity, background-color, border-color, color !important;
+      transition-duration: 150ms !important;
+      transform: none !important;
+    }
+  }
+}
