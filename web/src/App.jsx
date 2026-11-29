@@ -1,5 +1,5 @@
 import { useRef, useState, useEffect, useLayoutEffect, useMemo, useCallback } from "react";
-import { Volume2, Square, Download, AlertCircle, Play, Pause, RotateCcw, ArrowUpRight, Loader2 } from "lucide-react";
+import { Volume2, Square, Download, AlertCircle, Play, Pause, RotateCcw, ArrowUpRight, Loader2, Mic, Upload, Sparkles } from "lucide-react";
 import { AudioStreamQueue } from "./audioStreamer.js";
 import LoadingScreen from "./LoadingScreen.jsx";
 import { writeWavHeader } from "./utils.js";
@@ -44,6 +44,20 @@ const PRESETS = [
 ];
 
 const MODELS = {
+  chotu_tts_v0_6: {
+    id: "chotu_tts_v0_6",
+    label: "Chotu TTS v0.6 · Zero-Shot Cloning",
+    shortLabel: "v0.6",
+    sizeLabel: "Zero-Shot",
+    version: "v0.6",
+    device: "On-Device",
+    hfUrl: "https://huggingface.co/KingNish/Chotu-TTS-v0.6",
+    hasVoices: true,
+    hasSpeedLoops: false,
+    dynamicVoices: true,
+    supportsCloning: true,
+    voiceUnitLabel: "9.1 KB each",
+  },
   chotu_tts_v0_5: {
     id: "chotu_tts_v0_5",
     label: "Chotu TTS v0.5 · 1.30 MB",
@@ -55,6 +69,8 @@ const MODELS = {
     hasVoices: true,
     hasSpeedLoops: false,
     dynamicVoices: true,
+    supportsCloning: false,
+    voiceUnitLabel: "1 KB each",
   },
   chotu_tts_v0_3: {
     id: "chotu_tts_v0_3",
@@ -67,6 +83,7 @@ const MODELS = {
     hasVoices: true,
     hasSpeedLoops: false,
     dynamicVoices: false,
+    supportsCloning: false,
   },
   chotu_tts_v0_2: {
     id: "chotu_tts_v0_2",
@@ -79,6 +96,7 @@ const MODELS = {
     hasVoices: true,
     hasSpeedLoops: false,
     dynamicVoices: false,
+    supportsCloning: false,
   },
   chotu_tts_v0_1: {
     id: "chotu_tts_v0_1",
@@ -91,15 +109,38 @@ const MODELS = {
     hasVoices: false,
     hasSpeedLoops: true,
     dynamicVoices: false,
+    supportsCloning: false,
   },
 };
 
 const MODEL_LIST = [
+  MODELS.chotu_tts_v0_6,
   MODELS.chotu_tts_v0_5,
   MODELS.chotu_tts_v0_3,
   MODELS.chotu_tts_v0_2,
   MODELS.chotu_tts_v0_1,
 ];
+
+const CLONED_VOICE_ID = "__cloned__";
+
+async function decodeTo16kMono(arrayBuffer) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AudioCtx();
+  try {
+    const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+    const maxDurSec = Math.min(decoded.duration, 10.0);
+    const targetSamples = Math.max(1, Math.round(maxDurSec * 16000));
+    const offline = new OfflineAudioContext(1, targetSamples, 16000);
+    const src = offline.createBufferSource();
+    src.buffer = decoded;
+    src.connect(offline.destination);
+    src.start(0);
+    const rendered = await offline.startRendering();
+    return new Float32Array(rendered.getChannelData(0));
+  } finally {
+    try { await ctx.close(); } catch {}
+  }
+}
 
 const VOICES = [
   { id: "af_bella", label: "Bella", accent: "US · F" },
@@ -193,12 +234,23 @@ export default function App() {
   const textareaRef = useRef(null);
   const [highlightRects, setHighlightRects] = useState([]);
   const preloadRequested = useRef(false);
-  const expectedModelIdRef = useRef("chotu_tts_v0_5");
+  const expectedModelIdRef = useRef("chotu_tts_v0_6");
   const infoTimerRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const mediaStreamRef = useRef(null);
+  const recordTimerRef = useRef(null);
+  const recordStartRef = useRef(0);
+  const clonedBlobUrlRef = useRef(null);
 
-  const [modelId, setModelId] = useState("chotu_tts_v0_5");
+  const [modelId, setModelId] = useState("chotu_tts_v0_6");
   const [voice, setVoice] = useState("");
   const [dynamicVoicesByModel, setDynamicVoicesByModel] = useState({});
+  const [clonedVoice, setClonedVoice] = useState(null); // { id, label, ms, bytes, blobUrl }
+  const [isCloning, setIsCloning] = useState(false);
+  const [cloneStatus, setCloneStatus] = useState("");
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordSec, setRecordSec] = useState(0);
   const [isSwitchingModel, setIsSwitchingModel] = useState(false);
   const [inputText, setInputText] = useState(PRESETS[0].text);
   const [speed, setSpeed] = useState(1);
@@ -408,7 +460,10 @@ export default function App() {
               ...prev,
               [data.model]: formatted,
             }));
-            setVoice((prev) => (formatted.some((v) => v.id === prev) ? prev : formatted[0].id));
+            setVoice((prev) => {
+              if (loadedModel.supportsCloning && prev === CLONED_VOICE_ID) return prev;
+              return formatted.some((v) => v.id === prev) ? prev : formatted[0].id;
+            });
           } else if (loadedModel?.hasVoices && !loadedModel.dynamicVoices) {
             setVoice((prev) => (VOICES.some((v) => v.id === prev) ? prev : VOICES[0].id));
           }
@@ -417,6 +472,40 @@ export default function App() {
           setIsSwitchingModel(false);
           break;
         }
+        case "cloning_progress":
+          setIsCloning(true);
+          if (data.text) setCloneStatus(data.text);
+          break;
+        case "cloned": {
+          if (clonedBlobUrlRef.current) {
+            URL.revokeObjectURL(clonedBlobUrlRef.current);
+          }
+          const packBytes = data.packBytes instanceof Uint8Array
+            ? data.packBytes
+            : new Uint8Array(data.packBytes || 0);
+          const blob = new Blob([packBytes], { type: "application/octet-stream" });
+          const blobUrl = URL.createObjectURL(blob);
+          clonedBlobUrlRef.current = blobUrl;
+          const voiceKey = data.name || CLONED_VOICE_ID;
+          setClonedVoice({
+            id: voiceKey,
+            label: "My Cloned Voice",
+            ms: data.ms ?? 0,
+            bytes: packBytes.byteLength || 9076,
+            blobUrl,
+          });
+          setVoice(voiceKey);
+          setIsCloning(false);
+          setCloneStatus("");
+          break;
+        }
+        case "clone_error":
+          setIsCloning(false);
+          setCloneStatus("");
+          setInfoMessage(`Clone error: ${data.error}`);
+          clearTimeout(infoTimerRef.current);
+          infoTimerRef.current = setTimeout(() => setInfoMessage(null), 5000);
+          break;
         case "prefetched":
           if (typeof data.ipa === "string") {
             setPhonemePreview(data.ipa);
@@ -481,12 +570,19 @@ export default function App() {
       preloadRequested.current = true;
       worker.current.postMessage({
         type: "load",
-        modelId: "chotu_tts_v0_5",
+        modelId: "chotu_tts_v0_6",
       });
     }
     return () => {
       worker.current?.removeEventListener("message", onMessage);
       streamQueue.current?.stop();
+      clearInterval(recordTimerRef.current);
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      if (clonedBlobUrlRef.current) {
+        URL.revokeObjectURL(clonedBlobUrlRef.current);
+      }
     };
   }, []);
 
@@ -582,6 +678,104 @@ export default function App() {
     infoTimerRef.current = setTimeout(() => setInfoMessage(null), 2500);
   };
 
+  const submitAudioForCloning = async (arrayBuffer) => {
+    try {
+      setIsCloning(true);
+      setCloneStatus("Decoding 16 kHz audio...");
+      const pcm16k = await decodeTo16kMono(arrayBuffer);
+      if (pcm16k.length < 4800) {
+        throw new Error("Audio is too short — please provide at least 1.5 seconds.");
+      }
+      setCloneStatus("Cloning voice...");
+      worker.current?.postMessage(
+        {
+          type: "clone",
+          pcm16k,
+          name: CLONED_VOICE_ID,
+          modelId: "chotu_tts_v0_6",
+        },
+        [pcm16k.buffer]
+      );
+    } catch (err) {
+      setIsCloning(false);
+      setCloneStatus("");
+      setInfoMessage(`Clone error: ${err?.message || String(err)}`);
+      clearTimeout(infoTimerRef.current);
+      infoTimerRef.current = setTimeout(() => setInfoMessage(null), 5000);
+    }
+  };
+
+  const handleUploadAudio = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    await submitAudioForCloning(buf);
+  };
+
+  const stopRecording = () => {
+    clearInterval(recordTimerRef.current);
+    recordTimerRef.current = null;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+    setIsRecording(false);
+  };
+
+  const toggleRecording = async () => {
+    if (isRecording) {
+      stopRecording();
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setInfoMessage("Microphone access is not available in this browser.");
+      clearTimeout(infoTimerRef.current);
+      infoTimerRef.current = setTimeout(() => setInfoMessage(null), 4000);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      const chunks = [];
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
+        stream.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+        setIsRecording(false);
+        const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+        if (blob.size > 0) {
+          const buf = await blob.arrayBuffer();
+          await submitAudioForCloning(buf);
+        }
+      };
+
+      recordStartRef.current = performance.now();
+      setRecordSec(0);
+      setIsRecording(true);
+      recorder.start();
+
+      recordTimerRef.current = setInterval(() => {
+        const elapsed = (performance.now() - recordStartRef.current) / 1000;
+        setRecordSec(elapsed);
+        if (elapsed >= 10.0) {
+          stopRecording();
+        }
+      }, 100);
+    } catch (err) {
+      setIsRecording(false);
+      setInfoMessage(`Mic error: ${err?.message || "Permission denied"}`);
+      clearTimeout(infoTimerRef.current);
+      infoTimerRef.current = setTimeout(() => setInfoMessage(null), 4000);
+    }
+  };
+
   const handleModelChange = (nextId) => {
     if (nextId === modelId || !MODELS[nextId]) return;
     clearTimeout(infoTimerRef.current);
@@ -673,10 +867,22 @@ export default function App() {
 
   const remainingTime = Math.max(0, (totalDuration || 0) - playbackTime);
 
-  const activeModel = MODELS[modelId] || MODELS.chotu_tts_v0_5;
-  const activeVoices = activeModel.dynamicVoices
+  const activeModel = MODELS[modelId] || MODELS.chotu_tts_v0_6;
+  const baseVoices = activeModel.dynamicVoices
     ? dynamicVoicesByModel[activeModel.id] || []
     : VOICES;
+  const activeVoices =
+    activeModel.supportsCloning && clonedVoice
+      ? [
+          {
+            id: clonedVoice.id,
+            label: clonedVoice.label,
+            accent: `${Math.round(clonedVoice.ms)} ms`,
+            isCloned: true,
+          },
+          ...baseVoices,
+        ]
+      : baseVoices;
   const loading = status === "loading";
   const generating = status === "generating";
   const stageMeta = getStageMeta(displayProgress, loadText, activeModel.sizeLabel);
@@ -973,7 +1179,88 @@ export default function App() {
                 })}
               </div>
 
-              {/* Voice Pill Picker (50 dynamic voices on v0.5, 8 voices on v0.3/v0.2) */}
+              {/* In-Browser Zero-Shot Voice Cloning Bar (v0.6) */}
+              {activeModel.supportsCloning && (
+                <div className="rounded-lg border border-[#1e262d] bg-[#080b0e] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Sparkles className="w-3.5 h-3.5 text-[#2dd4bf] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5 font-sans text-xs">
+                        <span className="font-medium text-[#f3f1ec]">Clone Your Voice</span>
+                        <span className="text-[11px] text-[#96a3ad]">In-Browser</span>
+                        {isCloning ? (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#2dd4bf]/15 text-[#2dd4bf] text-[11px] font-mono">
+                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                            <span>{cloneStatus || "Cloning..."}</span>
+                          </span>
+                        ) : clonedVoice ? (
+                          <span className="px-1.5 py-0.5 rounded bg-[#2dd4bf]/15 text-[#2dd4bf] text-[11px] font-mono tabular-nums">
+                            Cloned in {Math.round(clonedVoice.ms)} ms · {(clonedVoice.bytes / 1024).toFixed(1)} KB
+                          </span>
+                        ) : (
+                          <span className="text-[11px] text-[#8895a0]">3–10s audio</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="audio/*,.wav,.mp3,.ogg,.m4a"
+                      onChange={handleUploadAudio}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={isCloning}
+                      onClick={toggleRecording}
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border font-sans text-xs font-medium active:scale-[0.98] transition-all duration-100 disabled:opacity-40 ${
+                        isRecording
+                          ? "border-red-500/80 bg-red-500 text-[#07090b]"
+                          : "border-[#242d35] bg-[#0c1015] hover:bg-[#131920] text-[#e4e0d8] hover:border-[#2dd4bf]/50"
+                      }`}
+                    >
+                      {isRecording ? (
+                        <>
+                          <Square className="w-3 h-3 fill-current" />
+                          <span className="font-mono tabular-nums">Stop ({recordSec.toFixed(1)}s)</span>
+                        </>
+                      ) : (
+                        <>
+                          <Mic className="w-3.5 h-3.5 text-[#2dd4bf]" />
+                          <span>Record Mic</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isCloning || isRecording}
+                      onClick={() => fileInputRef.current?.click()}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#242d35] bg-[#0c1015] hover:bg-[#131920] hover:border-[#2dd4bf]/50 font-sans text-xs font-medium text-[#e4e0d8] active:scale-[0.98] transition-all duration-100 disabled:opacity-40"
+                    >
+                      <Upload className="w-3.5 h-3.5 text-[#2dd4bf]" />
+                      <span>Upload Audio</span>
+                    </button>
+
+                    {clonedVoice && (
+                      <a
+                        href={clonedVoice.blobUrl}
+                        download="my-voice.chotuvp"
+                        title="Download 9.1 KB .chotuvp VoicePack"
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#2dd4bf]/40 bg-[#2dd4bf]/10 hover:bg-[#2dd4bf]/20 font-sans text-xs font-medium text-[#2dd4bf] active:scale-[0.98] transition-all duration-100"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Save .chotuvp</span>
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Voice Pill Picker */}
               {activeModel.hasVoices && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between font-sans text-xs">
@@ -981,7 +1268,7 @@ export default function App() {
                     <span className="text-[11px] text-[#96a3ad] tabular-nums">
                       {activeModel.dynamicVoices
                         ? activeVoices.length > 0
-                          ? `${activeVoices.length} voices · 1 KB each`
+                          ? `${activeVoices.length} voices · ${activeModel.voiceUnitLabel || "1 KB each"}`
                           : "Loading voices..."
                         : "8 voices · 896 B each"}
                     </span>

@@ -11,9 +11,33 @@ ort.env.wasm.proxy = false; // already inside a worker
 ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/";
 
 const SAMPLE_RATE = 24000;
-const DEFAULT_MODEL_ID = "chotu_tts_v0_5";
+const CLONER_SAMPLE_RATE = 16000;
+const DEFAULT_MODEL_ID = "chotu_tts_v0_6";
+
+const VP_FILM_LEN = 2786;
+const VP_STYLE_LEN = 8 * 192;
+const VP_PROSODY_LEN = 16;
+const VP_SPK_LEN = 192;
+const VP_TOTAL_FLOATS = VP_FILM_LEN + VP_STYLE_LEN + VP_PROSODY_LEN + VP_SPK_LEN;
 
 const MODEL_REGISTRY = {
+  chotu_tts_v0_6: {
+    id: "chotu_tts_v0_6",
+    modelUrl: "https://huggingface.co/KingNish/Chotu-TTS-v0.6/resolve/main/chotu_tts_v0_6_int8_all.onnx",
+    modelCacheKey: "https://huggingface.co/KingNish/Chotu-TTS-v0.6/resolve/main/chotu_tts_v0_6_int8_all.onnx",
+    clonerUrl: "https://huggingface.co/KingNish/Chotu-TTS-v0.6/resolve/main/chotu_v0_6_cloner_int8.onnx",
+    clonerCacheKey: "https://huggingface.co/KingNish/Chotu-TTS-v0.6/resolve/main/chotu_v0_6_cloner_int8.onnx",
+    vocabUrl: "https://huggingface.co/KingNish/Chotu-TTS-v0.6/resolve/main/vocab.json",
+    voiceBaseUrl: "https://huggingface.co/KingNish/Chotu-TTS-v0.6/resolve/main/voices",
+    cacheName: "chotu-tts-v0.6-cache",
+    modelName: "Chotu TTS v0.6 (Zero-Shot)",
+    isZip: false,
+    isV2Engine: true,
+    isVoicePack: true,
+    decKvShape: [4, 2, 1, 4, 40, 48],
+    olaTailLen: 212,
+    dynamicVoices: true,
+  },
   chotu_tts_v0_5: {
     id: "chotu_tts_v0_5",
     modelUrl: "https://huggingface.co/KingNish/Chotu-TTS-v0.5/resolve/main/chotu_tts_v0_5_int8_all.onnx",
@@ -75,6 +99,102 @@ function getModelConfig(modelId) {
 
 let activeModelId = null;
 let currentSession = null;
+let clonerSession = null;
+let clonerModelId = null;
+
+function f16ToF32(h) {
+  const s = (h >> 15) & 1;
+  const e = (h >> 10) & 0x1f;
+  const f = h & 0x3ff;
+  if (e === 0) return (s ? -1 : 1) * Math.pow(2, -14) * (f / 1024);
+  if (e === 0x1f) return f ? NaN : (s ? -Infinity : Infinity);
+  return (s ? -1 : 1) * Math.pow(2, e - 15) * (1 + f / 1024);
+}
+
+const _f32Buf = new ArrayBuffer(4);
+const _f32View = new Float32Array(_f32Buf);
+const _u32View = new Uint32Array(_f32Buf);
+function f32ToF16(val) {
+  _f32View[0] = val;
+  const x = _u32View[0];
+  const sign = (x >>> 16) & 0x8000;
+  const exp = ((x >>> 23) & 0xff) - 112;
+  let mant = x & 0x7fffff;
+  if (exp <= 0) {
+    if (exp < -10) return sign;
+    mant = (mant | 0x800000) >>> (1 - exp);
+    return sign + ((mant + 0x1000) >>> 13);
+  }
+  if (exp >= 31) return sign | 0x7c00 | (mant ? 1 : 0);
+  return sign + (exp << 10) + ((mant + 0x1000) >>> 13);
+}
+
+const CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function parseChotuVP(arrayBuffer) {
+  if (arrayBuffer.byteLength < 16) throw new Error("VoicePack too small");
+  const dv = new DataView(arrayBuffer);
+  if (dv.getUint8(0) !== 0x43 || dv.getUint8(1) !== 0x48 || dv.getUint8(2) !== 0x56 || dv.getUint8(3) !== 0x50) {
+    throw new Error("Invalid VoicePack magic (expected CHVP)");
+  }
+  const version = dv.getUint8(4);
+  if (version !== 1) throw new Error(`Unsupported VoicePack version: ${version}`);
+  const dtype = dv.getUint8(5); // 0 = fp16, 1 = fp32
+  const elemBytes = dtype === 0 ? 2 : dtype === 1 ? 4 : 0;
+  if (!elemBytes) throw new Error(`Unsupported VoicePack dtype: ${dtype}`);
+  const neededBytes = 16 + VP_TOTAL_FLOATS * elemBytes;
+  if (arrayBuffer.byteLength < neededBytes) {
+    throw new Error(`Truncated VoicePack: expected >= ${neededBytes} bytes, got ${arrayBuffer.byteLength}`);
+  }
+  const flat = new Float32Array(VP_TOTAL_FLOATS);
+  let off = 16;
+  if (dtype === 0) {
+    for (let i = 0; i < VP_TOTAL_FLOATS; i++, off += 2) flat[i] = f16ToF32(dv.getUint16(off, true));
+  } else {
+    for (let i = 0; i < VP_TOTAL_FLOATS; i++, off += 4) flat[i] = dv.getFloat32(off, true);
+  }
+  let p = 0;
+  const film_pack = flat.slice(p, (p += VP_FILM_LEN));
+  const style_tokens = flat.slice(p, (p += VP_STYLE_LEN));
+  const prosody_stats = flat.slice(p, (p += VP_PROSODY_LEN));
+  const spk_id = flat.slice(p, (p += VP_SPK_LEN));
+  return { film_pack, style_tokens, prosody_stats, spk_id };
+}
+
+function encodeChotuVP({ film_pack, style_tokens, prosody_stats, spk_id }) {
+  const payloadBytes = VP_TOTAL_FLOATS * 2;
+  const out = new Uint8Array(16 + payloadBytes);
+  const dv = new DataView(out.buffer);
+  out[0] = 0x43; out[1] = 0x48; out[2] = 0x56; out[3] = 0x50; // "CHVP"
+  dv.setUint8(4, 1); // version 1
+  dv.setUint8(5, 0); // dtype 0 = fp16
+  dv.setUint16(6, 0, true); // flags
+  dv.setUint32(8, payloadBytes, true);
+  let off = 16;
+  const writeArr = (arr, len) => {
+    for (let i = 0; i < len; i++, off += 2) dv.setUint16(off, f32ToF16(arr[i] || 0), true);
+  };
+  writeArr(film_pack, VP_FILM_LEN);
+  writeArr(style_tokens, VP_STYLE_LEN);
+  writeArr(prosody_stats, VP_PROSODY_LEN);
+  writeArr(spk_id, VP_SPK_LEN);
+  dv.setUint32(12, crc32(out.subarray(16)), true);
+  return out;
+}
 
 function disposeTensors(obj) {
   if (!obj) return;
@@ -265,19 +385,20 @@ async function loadVoiceIndex(cfg) {
     json = await res.json();
   }
 
+  const defaultExt = cfg.isVoicePack ? ".chotuvp" : ".bin";
   const rawList = Array.isArray(json?.voices) ? json.voices : Array.isArray(json) ? json : [];
   const voices = rawList
     .map((entry, idx) => {
       if (typeof entry === "string") {
-        const id = entry.replace(/\.bin$/i, "");
-        return { id, name: id, file: `${id}.bin`, bytes: null, rank: idx, mean_f0_hz: null };
+        const id = entry.replace(/\.(bin|chotuvp)$/i, "");
+        return { id, name: id, file: `${id}${defaultExt}`, bytes: null, rank: idx, mean_f0_hz: null };
       }
-      const id = entry?.id || entry?.name || (entry?.file ? entry.file.replace(/\.bin$/i, "") : "");
+      const id = entry?.id || entry?.name || (entry?.file ? entry.file.replace(/\.(bin|chotuvp)$/i, "") : "");
       if (!id) return null;
       return {
         id,
         name: entry.name || id,
-        file: entry.file || `${id}.bin`,
+        file: entry.file || `${id}${defaultExt}`,
         bytes: entry.bytes ?? null,
         rank: typeof entry.rank === "number" ? entry.rank : idx,
         mean_f0_hz: typeof entry.mean_f0_hz === "number" ? entry.mean_f0_hz : null,
@@ -291,13 +412,15 @@ async function loadVoiceIndex(cfg) {
 
 async function loadVoice(voiceId = "af_heart", modelId = activeModelId || DEFAULT_MODEL_ID) {
   const cfg = getModelConfig(modelId);
-  const fallbackId = cfg.dynamicVoices ? voiceIndexCache.get(cfg.id)?.[0]?.id || "af_heart" : "af_heart";
+  const indexList = voiceIndexCache.get(cfg.id);
+  const fallbackId = cfg.dynamicVoices ? indexList?.[0]?.id || "af_heart" : "af_heart";
   const safeId = voiceId || fallbackId;
-  const voiceDim = cfg.voiceDim || 224;
   const cacheKey = `${cfg.id}::${safeId}`;
   if (voiceCache.has(cacheKey)) return voiceCache.get(cacheKey);
 
-  const url = `${cfg.voiceBaseUrl}/${safeId}.bin`;
+  const indexEntry = indexList?.find((v) => v.id === safeId);
+  const fileName = indexEntry?.file || `${safeId}${cfg.isVoicePack ? ".chotuvp" : ".bin"}`;
+  const url = `${cfg.voiceBaseUrl}/${fileName}`;
 
   let cache = null;
   let buffer = null;
@@ -326,12 +449,125 @@ async function loadVoice(voiceId = "af_heart", modelId = activeModelId || DEFAUL
     buffer = await res.arrayBuffer();
   }
 
+  if (cfg.isVoicePack) {
+    const pack = parseChotuVP(buffer);
+    voiceCache.set(cacheKey, pack);
+    return pack;
+  }
+
+  const voiceDim = cfg.voiceDim || 224;
   const vec = new Float32Array(buffer);
   if (vec.length !== voiceDim) {
     throw new Error(`Invalid voice vector "${safeId}": expected ${voiceDim} floats, got ${vec.length}`);
   }
   voiceCache.set(cacheKey, vec);
   return vec;
+}
+
+async function loadClonerSession(cfg) {
+  if (!cfg.clonerUrl) throw new Error(`Model ${cfg.id} does not support voice cloning`);
+  if (clonerSession && clonerModelId === cfg.id) return clonerSession;
+
+  self.postMessage({
+    status: "cloning_progress",
+    progress: 0,
+    text: "Loading voice cloner...",
+  });
+
+  const clonerBuf = await fetchWithProgress(
+    cfg.clonerUrl,
+    cfg.cacheName,
+    (pct, text) => {
+      self.postMessage({ status: "cloning_progress", progress: pct, text });
+    },
+    undefined,
+    cfg.clonerCacheKey || cfg.clonerUrl,
+    { isZip: false, label: "voice cloner" }
+  );
+
+  self.postMessage({
+    status: "cloning_progress",
+    progress: 95,
+    text: "Compiling voice cloner...",
+  });
+
+  await runExclusive(async () => {
+    const oldCloner = clonerSession;
+    clonerSession = await createSession(clonerBuf);
+    clonerModelId = cfg.id;
+    if (oldCloner) {
+      try { await oldCloner.release?.(); } catch {}
+    }
+  });
+
+  return clonerSession;
+}
+
+async function cloneVoice({ pcm16k, name = "__cloned__", modelId = "chotu_tts_v0_6" }) {
+  const cfg = getModelConfig(modelId);
+  if (!cfg.clonerUrl) {
+    throw new Error(`Model ${cfg.id} does not support voice cloning`);
+  }
+  const raw = pcm16k instanceof Float32Array ? pcm16k : new Float32Array(pcm16k);
+  if (!raw || raw.length === 0) {
+    throw new Error("Empty audio sample for voice cloning");
+  }
+
+  const minSamples = Math.round(1.5 * CLONER_SAMPLE_RATE); // 1.5s
+  const maxSamples = 10 * CLONER_SAMPLE_RATE; // 10s
+  let clipped;
+  if (raw.length > maxSamples) {
+    clipped = raw.subarray(0, maxSamples);
+  } else if (raw.length < minSamples) {
+    clipped = new Float32Array(minSamples);
+    clipped.set(raw, 0);
+  } else {
+    clipped = raw;
+  }
+
+  const session = await loadClonerSession(cfg);
+  self.postMessage({
+    status: "cloning_progress",
+    progress: 98,
+    text: "Extracting voiceprint...",
+  });
+
+  const audioTensor = new ort.Tensor("float32", clipped, [1, clipped.length]);
+  let results = null;
+  let ms = 0;
+  try {
+    results = await runExclusive(async () => {
+      const t0 = performance.now();
+      const out = await session.run({ audio: audioTensor });
+      ms = Math.round((performance.now() - t0) * 10) / 10;
+      return out;
+    });
+
+    const pack = {
+      film_pack: Float32Array.from(results.film_pack.data),
+      style_tokens: Float32Array.from(results.style_tokens.data),
+      prosody_stats: Float32Array.from(results.prosody_stats.data),
+      spk_id: Float32Array.from(results.spk_id.data),
+    };
+
+    const voiceKey = name || "__cloned__";
+    voiceCache.set(`${cfg.id}::${voiceKey}`, pack);
+    const packBytes = encodeChotuVP(pack);
+
+    self.postMessage(
+      {
+        type: "cloned",
+        status: "cloned",
+        name: voiceKey,
+        ms,
+        packBytes,
+      },
+      [packBytes.buffer]
+    );
+  } finally {
+    audioTensor.dispose();
+    disposeTensors(results);
+  }
 }
 
 async function loadModelBytes(modelId = activeModelId || DEFAULT_MODEL_ID, onProgress = () => {}) {
@@ -498,8 +734,15 @@ async function warmupSessionV2(cfg) {
   // Preload eSpeak-NG G2P in parallel with dummy ORT warmup
   const g2pWarm = phonemize("hi").catch(() => {});
 
-  const voiceDim = cfg.voiceDim || 224;
-  const dummyVoice = new ort.Tensor("float32", new Float32Array(voiceDim), [1, voiceDim]);
+  const voiceFeeds = cfg.isVoicePack
+    ? {
+        film_pack: new ort.Tensor("float32", new Float32Array(VP_FILM_LEN), [1, VP_FILM_LEN]),
+        style_tokens: new ort.Tensor("float32", new Float32Array(VP_STYLE_LEN), [1, 8, 192]),
+        prosody_stats: new ort.Tensor("float32", new Float32Array(VP_PROSODY_LEN), [1, VP_PROSODY_LEN]),
+      }
+    : {
+        voice_vec: new ort.Tensor("float32", new Float32Array(cfg.voiceDim || 224), [1, cfg.voiceDim || 224]),
+      };
   const dummyChunk = new ort.Tensor("int64", new BigInt64Array([50n, 156n, 25n, 16n, 50n, 156n, 25n, 4n]), [1, 8]);
   const dummyCommit = new ort.Tensor("int64", new BigInt64Array([4n]), [1]);
 
@@ -508,7 +751,7 @@ async function warmupSessionV2(cfg) {
       const states = createV2InitialStates(cfg);
       const feeds = {
         phoneme_chunk: dummyChunk,
-        voice_vec: dummyVoice,
+        ...voiceFeeds,
         commit_len: dummyCommit,
         ...states,
       };
@@ -521,7 +764,7 @@ async function warmupSessionV2(cfg) {
       }
     }
   } finally {
-    dummyVoice.dispose();
+    disposeTensors(voiceFeeds);
     dummyChunk.dispose();
     dummyCommit.dispose();
   }
@@ -799,8 +1042,15 @@ async function generateV2({ text, voiceId, genId, t0, cfg }) {
     throw new Error("Could not extract any valid phonemes from input text.");
   }
 
-  const voiceDim = cfg.voiceDim || 224;
-  const voiceTensor = new ort.Tensor("float32", voiceData, [1, voiceDim]);
+  const voiceFeeds = cfg.isVoicePack
+    ? {
+        film_pack: new ort.Tensor("float32", voiceData.film_pack, [1, VP_FILM_LEN]),
+        style_tokens: new ort.Tensor("float32", voiceData.style_tokens, [1, 8, 192]),
+        prosody_stats: new ort.Tensor("float32", voiceData.prosody_stats, [1, VP_PROSODY_LEN]),
+      }
+    : {
+        voice_vec: new ort.Tensor("float32", voiceData, [1, cfg.voiceDim || 224]),
+      };
   let states = createV2InitialStates(cfg);
 
   const allPcmChunks = [];
@@ -829,7 +1079,7 @@ async function generateV2({ text, voiceId, genId, t0, cfg }) {
 
       const feeds = {
         phoneme_chunk: phonemeTensor,
-        voice_vec: voiceTensor,
+        ...voiceFeeds,
         commit_len: commitTensor,
         ...prevStates,
       };
@@ -956,7 +1206,7 @@ async function generateV2({ text, voiceId, genId, t0, cfg }) {
     }
   } finally {
     disposeTensors(states);
-    voiceTensor.dispose();
+    disposeTensors(voiceFeeds);
   }
 
   if (genId !== currentGenerationId) return;
@@ -1032,6 +1282,24 @@ self.addEventListener("message", async (e) => {
         ipa,
       });
     } catch {}
+    return;
+  }
+
+  if (data.type === "clone") {
+    try {
+      await cloneVoice({
+        pcm16k: data.pcm16k,
+        name: data.name || "__cloned__",
+        modelId: data.modelId || activeModelId || "chotu_tts_v0_6",
+      });
+    } catch (err) {
+      console.error("Voice clone error:", err);
+      self.postMessage({
+        type: "clone_error",
+        status: "clone_error",
+        error: err.message || String(err),
+      });
+    }
     return;
   }
 

@@ -6,8 +6,11 @@ from chotu_tts.v06.cloner import (
     AlkoveHybridCloner,
     ClonerOutput,
     CustomConvNeXtCloner,
+    EndToEndVoiceCloner,
     FrozenV05FiLMBridge,
+    FullVoiceCloner,
     MelF0FeatureExtractor,
+    PhysicsFrontEnd86,
 )
 from chotu_tts.v06.export_cloner import export_cloner_onnx
 from chotu_tts.v06.voicepack import (
@@ -27,9 +30,12 @@ __all__ = [
     "PROSODY_DIM",
     "SPK_ID_DIM",
     "MelF0FeatureExtractor",
+    "PhysicsFrontEnd86",
     "ClonerOutput",
     "AlkoveHybridCloner",
     "CustomConvNeXtCloner",
+    "FullVoiceCloner",
+    "EndToEndVoiceCloner",
     "FrozenV05FiLMBridge",
     "export_cloner_onnx",
 ]

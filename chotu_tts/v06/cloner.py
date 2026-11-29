@@ -620,10 +620,406 @@ class FrozenV05FiLMBridge(nn.Module):
         return self.forward_from_film_pack(pids, film_pack, gt_durs=gt_durs, p_mask=p_mask)
 
 
+class PhysicsFrontEnd86(nn.Module):
+    """100% ONNX opset-17 exportable 16 kHz raw audio -> (feats [B, 86, T], raw_prosody [B, 16]).
+
+    Uses a single fixed Hann-windowed DFT Conv1d filterbank (NO torch.fft / torch.stft / torch.quantile)
+    so browser WASM ONNX Runtime has zero JS DSP bugs and 100% numerical parity with PyTorch.
+
+    Output 86 channels at 100 Hz (hop=160, n_fft=400):
+      - [0:80]  Normalized 80-bin Log-Mel spectrogram
+      - [80]    Log-F0 proxy (Wiener-Khinchin lag correlation soft-argmax, v0.5 lf0 scale)
+      - [81]    Delta Log-F0
+      - [82]    Voicing probability proxy in [0, 1]
+      - [83]    Normalized Log-RMS energy
+      - [84]    Normalized Spectral Tilt (high mel - low mel)
+      - [85]    Normalized High-Frequency Breathiness (> 3.5 kHz log energy ratio)
+    """
+
+    def __init__(
+        self,
+        sample_rate: int = 16000,
+        n_fft: int = 400,
+        hop_length: int = 160,
+        n_mels: int = 80,
+        f_min: float = 40.0,
+        f_max: float = 7600.0,
+        f0_min: float = 75.0,
+        f0_max: float = 500.0,
+        n_f0_bins: int = 64,
+    ) -> None:
+        super().__init__()
+        self.sample_rate = int(sample_rate)
+        self.n_fft = int(n_fft)
+        self.hop_length = int(hop_length)
+        self.n_mels = int(n_mels)
+        self.n_bins = self.n_fft // 2 + 1  # 201
+        self.n_f0_bins = int(n_f0_bins)
+
+        # Fixed Hann-windowed DFT basis [2 * n_bins, 1, n_fft] (real cos stacked over imag -sin)
+        window = torch.hann_window(self.n_fft, periodic=False, dtype=torch.float64)
+        n = torch.arange(self.n_fft, dtype=torch.float64).unsqueeze(0)  # [1, n_fft]
+        k = torch.arange(self.n_bins, dtype=torch.float64).unsqueeze(1)  # [n_bins, 1]
+        angles = 2.0 * math.pi * k * n / float(self.n_fft)
+        dft_cos = (torch.cos(angles) * window.unsqueeze(0)).to(torch.float32)  # [n_bins, n_fft]
+        dft_sin = (-torch.sin(angles) * window.unsqueeze(0)).to(torch.float32)  # [n_bins, n_fft]
+        dft_weight = torch.cat([dft_cos, dft_sin], dim=0).unsqueeze(1)  # [2*n_bins, 1, n_fft]
+        self.register_buffer("dft_weight", dft_weight, persistent=True)
+
+        # Slaney Mel filterbank [n_bins, 80]
+        mel_fb = _build_mel_filterbank(self.sample_rate, self.n_fft, self.n_mels, f_min, f_max)
+        self.register_buffer("mel_fb", mel_fb, persistent=True)
+
+        # Wiener-Khinchin cosine lag matrix [n_bins, n_f0_bins] for ONNX-native F0 & voicing proxy
+        log_f0_grid = torch.linspace(math.log(f0_min), math.log(f0_max), self.n_f0_bins, dtype=torch.float64)
+        lags = float(self.sample_rate) / torch.exp(log_f0_grid)  # [n_f0_bins] in [32, 213]
+        # Symmetric real IDFT weights: 1 for DC/Nyquist, 2 for interior bins
+        bin_w = torch.full((self.n_bins, 1), 2.0, dtype=torch.float64)
+        bin_w[0, 0] = 1.0
+        bin_w[-1, 0] = 1.0
+        ac_basis = torch.cos(2.0 * math.pi * k * lags.unsqueeze(0) / float(self.n_fft)) * bin_w
+        self.register_buffer("ac_basis", ac_basis.to(torch.float32), persistent=True)  # [n_bins, n_f0_bins]
+        self.register_buffer("ac0_weights", bin_w.squeeze(1).to(torch.float32).view(1, self.n_bins, 1), persistent=True)
+        self.register_buffer("log_f0_grid", log_f0_grid.to(torch.float32).view(1, 1, self.n_f0_bins), persistent=True)
+
+        # Spectral centroid bin index [1, 80, 1] and high-freq mask (> 3500 Hz) [1, n_bins, 1]
+        self.register_buffer(
+            "mel_bin_idx",
+            torch.linspace(0.0, 1.0, self.n_mels, dtype=torch.float32).view(1, self.n_mels, 1),
+            persistent=True,
+        )
+        freqs = torch.linspace(0.0, self.sample_rate / 2.0, self.n_bins, dtype=torch.float32)
+        hf_mask = (freqs >= 3500.0).to(torch.float32).view(1, self.n_bins, 1)
+        self.register_buffer("hf_mask", hf_mask, persistent=True)
+
+    def forward(self, audio: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        # audio: [B, samples] float32 at 16 kHz
+        x = audio.unsqueeze(1)  # [B, 1, N]
+        spec = F.conv1d(x, self.dft_weight, stride=self.hop_length, padding=self.n_fft // 2)  # [B, 2*n_bins, T]
+        real = spec[:, : self.n_bins, :]
+        imag = spec[:, self.n_bins :, :]
+        power = real * real + imag * imag  # [B, 201, T]
+
+        # 1) 80 Log-Mel channels (utterance-normalized)
+        mel = torch.matmul(power.transpose(1, 2), self.mel_fb).transpose(1, 2)  # [B, 80, T]
+        log_mel = torch.log(torch.clamp(mel, min=1e-5))
+        mel_mean = log_mel.mean(dim=(1, 2), keepdim=True)
+        mel_std = torch.sqrt(((log_mel - mel_mean) ** 2).mean(dim=(1, 2), keepdim=True) + 1e-6)
+        norm_mel = (log_mel - mel_mean) / mel_std  # [B, 80, T]
+
+        # 2) RMS energy channel
+        tot_power = (power * self.ac0_weights).sum(dim=1, keepdim=True)  # [B, 1, T]
+        rms = torch.sqrt(tot_power / float(self.n_fft * self.n_fft) + 1e-8)
+        log_rms = torch.log(rms + 1e-5)  # [B, 1, T]
+        rms_mean = log_rms.mean(dim=-1, keepdim=True)
+        rms_std = torch.sqrt(((log_rms - rms_mean) ** 2).mean(dim=-1, keepdim=True) + 1e-6)
+        rms_feat = (log_rms - rms_mean) / rms_std  # [B, 1, T]
+
+        # 3) Wiener-Khinchin autocorrelation -> F0 proxy + Voicing proxy
+        ac_lags = torch.matmul(power.transpose(1, 2), self.ac_basis)  # [B, T, n_f0_bins]
+        norm_ac = ac_lags / torch.clamp(tot_power.transpose(1, 2), min=1e-6)  # [B, T, n_f0_bins]
+        peak_ac = norm_ac.max(dim=-1).values.unsqueeze(1)  # [B, 1, T]
+        ac_prob = F.softmax(norm_ac * 18.0, dim=-1)  # [B, T, n_f0_bins]
+        log_f0 = (ac_prob * self.log_f0_grid).sum(dim=-1).unsqueeze(1)  # [B, 1, T]
+
+        voicing_proxy = torch.sigmoid((peak_ac - 0.25) * 10.0) * torch.sigmoid((log_rms - (rms_mean - 0.5)) * 4.0)
+        lf0_norm = (log_f0 - 4.95303) / 0.32925
+        lf0_feat = lf0_norm * voicing_proxy  # [B, 1, T]
+
+        # 4) Delta Log-F0
+        delta_lf0 = F.pad(lf0_feat[:, :, 1:] - lf0_feat[:, :, :-1], (1, 0))  # [B, 1, T]
+
+        # 5) Spectral Tilt (high mel - low mel)
+        tilt = log_mel[:, 50:, :].mean(dim=1, keepdim=True) - log_mel[:, :20, :].mean(dim=1, keepdim=True)
+        tilt_mean = tilt.mean(dim=-1, keepdim=True)
+        tilt_std = torch.sqrt(((tilt - tilt_mean) ** 2).mean(dim=-1, keepdim=True) + 1e-6)
+        tilt_feat = (tilt - tilt_mean) / tilt_std  # [B, 1, T]
+
+        # 6) High-Frequency Breathiness (> 3.5 kHz log energy ratio)
+        hf_power = (power * self.hf_mask).sum(dim=1, keepdim=True)
+        breath = torch.log(hf_power + 1e-6) - torch.log(tot_power + 1e-6)
+        breath_mean = breath.mean(dim=-1, keepdim=True)
+        breath_std = torch.sqrt(((breath - breath_mean) ** 2).mean(dim=-1, keepdim=True) + 1e-6)
+        breath_feat = (breath - breath_mean) / breath_std  # [B, 1, T]
+
+        feats = torch.cat(
+            [norm_mel, lf0_feat, delta_lf0, voicing_proxy, rms_feat, tilt_feat, breath_feat],
+            dim=1,
+        )  # [B, 86, T]
+
+        # Utterance-level 16-d raw_prosody statistics (100% vectorized, ONNX opset-17 safe)
+        v_w = voicing_proxy / (voicing_proxy.sum(dim=-1, keepdim=True) + 1e-5)  # [B, 1, T]
+        f0_m = (lf0_norm * v_w).sum(dim=-1)  # [B, 1]
+        f0_s = torch.sqrt((((lf0_norm - f0_m.unsqueeze(-1)) ** 2) * v_w).sum(dim=-1) + 1e-6)  # [B, 1]
+
+        # Smooth lower / upper tail means as ONNX-native p10 / p90 proxies
+        w_lo = v_w * torch.sigmoid(-(lf0_norm - f0_m.unsqueeze(-1)) * 4.0)
+        w_hi = v_w * torch.sigmoid((lf0_norm - f0_m.unsqueeze(-1)) * 4.0)
+        f0_p10 = (lf0_norm * w_lo).sum(dim=-1) / (w_lo.sum(dim=-1) + 1e-5)
+        f0_p90 = (lf0_norm * w_hi).sum(dim=-1) / (w_hi.sum(dim=-1) + 1e-5)
+        f0_p50 = 0.5 * (f0_p10 + f0_p90)
+        f0_rng = f0_p90 - f0_p10
+        f0_d_std = torch.sqrt(
+            ((delta_lf0 - delta_lf0.mean(dim=-1, keepdim=True)) ** 2).mean(dim=-1) + 1e-6
+        )
+        v_ratio = voicing_proxy.mean(dim=-1)
+
+        e_m = rms_mean.squeeze(-1)  # [B, 1]
+        e_s = rms_std.squeeze(-1)  # [B, 1]
+        ew_lo = torch.sigmoid(-(log_rms - rms_mean) * 4.0)
+        ew_hi = torch.sigmoid((log_rms - rms_mean) * 4.0)
+        e_lo = (log_rms * ew_lo).sum(dim=-1) / (ew_lo.sum(dim=-1) + 1e-5)
+        e_hi = (log_rms * ew_hi).sum(dim=-1) / (ew_hi.sum(dim=-1) + 1e-5)
+        e_rng = e_hi - e_lo
+        act_ratio = torch.sigmoid((log_rms - (rms_mean - 0.5 * rms_std)) * 4.0).mean(dim=-1)
+
+        mel_prob = F.softmax(log_mel, dim=1)
+        centroid = (mel_prob * self.mel_bin_idx).sum(dim=1, keepdim=True).mean(dim=-1)
+        tilt_m = tilt_mean.squeeze(-1)
+        breath_m = breath_mean.squeeze(-1)
+        mel_diff = norm_mel[:, :, 1:] - norm_mel[:, :, :-1]
+        flux_m = torch.sqrt((mel_diff * mel_diff).mean(dim=1, keepdim=True) + 1e-8).mean(dim=-1)
+
+        raw_prosody = torch.cat(
+            [
+                f0_m,
+                f0_s,
+                f0_p10,
+                f0_p50,
+                f0_p90,
+                f0_rng,
+                f0_d_std,
+                v_ratio,
+                e_m,
+                e_s,
+                e_rng,
+                act_ratio,
+                centroid,
+                tilt_m,
+                breath_m,
+                flux_m,
+            ],
+            dim=-1,
+        )  # [B, 16]
+        return feats, raw_prosody
+
+
+class _ConvNeXtSE1DBlock(nn.Module):
+    """Multi-scale 1D ConvNeXt block with Linear pointwise MLPs (0 ConvInteger) and Squeeze-Excitation."""
+
+    def __init__(
+        self,
+        dim: int,
+        mlp_dim: int,
+        kernel_size: int = 7,
+        dilation: int = 1,
+        se_reduction: int = 4,
+    ) -> None:
+        super().__init__()
+        padding = (kernel_size - 1) * dilation // 2
+        self.dwconv = nn.Conv1d(
+            dim,
+            dim,
+            kernel_size=kernel_size,
+            padding=padding,
+            dilation=dilation,
+            groups=dim,
+        )
+        self.norm = nn.LayerNorm(dim)
+        self.pw1 = nn.Linear(dim, mlp_dim)
+        self.pw2 = nn.Linear(mlp_dim, dim)
+        se_hidden = max(16, dim // se_reduction)
+        self.se = nn.Sequential(
+            nn.Linear(dim, se_hidden),
+            nn.SiLU(),
+            nn.Linear(se_hidden, dim),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: [B, T, C]
+        h = self.dwconv(x.transpose(1, 2)).transpose(1, 2)
+        h = self.pw2(F.gelu(self.pw1(self.norm(h))))
+        gate = self.se(h.mean(dim=1, keepdim=True))
+        return x + h * gate
+
+
+class _StylePerceiverLayer(nn.Module):
+    """One Perceiver cross-attention + FFN layer over frame-level features."""
+
+    def __init__(self, dim: int, mlp_dim: int, num_heads: int = 4) -> None:
+        super().__init__()
+        self.q_norm = nn.LayerNorm(dim)
+        self.cross_attn = _MultiHeadAttention(dim, dim, num_heads=num_heads)
+        self.ffn_norm = nn.LayerNorm(dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(dim, mlp_dim),
+            nn.GELU(),
+            nn.Linear(mlp_dim, dim),
+        )
+
+    def forward(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+        q = q + self.cross_attn(self.q_norm(q), kv)
+        q = q + self.ffn(self.ffn_norm(q))
+        return q
+
+
+class FullVoiceCloner(nn.Module):
+    """Arm B v2: 86-ch Multi-Scale ConvNeXt-SE + MFA + 3-Branch Disentangled Voice Cloner (~1.97M params).
+
+    Architecture:
+      - Input stem: Linear(86 -> 192) + LayerNorm + SiLU
+      - 4x Multi-Scale ConvNeXt-SE 1D blocks (dilations 1, 2, 4, 8; C=192; 0 ConvInteger)
+      - MFA Concat: concat all 4 block outputs (768 -> 256 Linear + SiLU + LayerNorm)
+      - Branch 1 (Global Timbre): Multi-Head Attentive Stats Pooling -> film_pack [B, 2786]
+      - Branch 2 (Way-of-Speaking): 2-layer 8-Query Style Perceiver Cross-Attn -> style_tokens [B, 8, 192]
+      - Branch 3 (Physics Anchor): prosody_head -> prosody_stats [B, 16]
+      - Branch 4 (Speaker ID): L2-normalized spk_id [B, 192] for alkove-timbre-1 distillation
+    """
+
+    def __init__(
+        self,
+        in_dim: int = 86,
+        backbone_dim: int = 192,
+        backbone_mlp_dim: int = 320,
+        mfa_dim: int = 256,
+        style_dim: int = STYLE_TOKENS_SHAPE[1],
+        style_mlp_dim: int = 320,
+        num_style_tokens: int = STYLE_TOKENS_SHAPE[0],
+        num_heads: int = 4,
+        film_bottleneck: int = 112,
+    ) -> None:
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.backbone_dim = int(backbone_dim)
+        self.mfa_dim = int(mfa_dim)
+        self.style_dim = int(style_dim)
+        self.num_style_tokens = int(num_style_tokens)
+
+        self.stem = nn.Linear(self.in_dim, self.backbone_dim)
+        self.stem_norm = nn.LayerNorm(self.backbone_dim)
+
+        dilations = (1, 2, 4, 8)
+        self.blocks = nn.ModuleList(
+            [
+                _ConvNeXtSE1DBlock(
+                    self.backbone_dim,
+                    mlp_dim=backbone_mlp_dim,
+                    kernel_size=7,
+                    dilation=d,
+                    se_reduction=4,
+                )
+                for d in dilations
+            ]
+        )
+
+        # Multi-layer Feature Aggregation (4 * 192 = 768 -> 256)
+        self.mfa_proj = nn.Linear(len(dilations) * self.backbone_dim, self.mfa_dim)
+        self.mfa_norm = nn.LayerNorm(self.mfa_dim)
+
+        # Branch 1: Global Timbre (MH-ASP -> film_pack [B, 2786])
+        self.asp = _MultiHeadAttentiveStatsPool(self.mfa_dim, num_heads=num_heads, attn_hidden=128)
+        self.timbre_proj = nn.Sequential(
+            nn.Linear(2 * self.mfa_dim, self.mfa_dim),
+            nn.LayerNorm(self.mfa_dim),
+            nn.SiLU(),
+        )
+        self.film_bottleneck = nn.Sequential(
+            nn.Linear(self.mfa_dim, film_bottleneck),
+            nn.SiLU(),
+        )
+        self.film_head = nn.Linear(film_bottleneck, FILM_PACK_DIM)
+
+        # Branch 2: Way-of-Speaking (2-layer 8-Query Style Perceiver Cross-Attention)
+        self.style_queries = nn.Parameter(torch.randn(1, self.num_style_tokens, self.style_dim) * 0.02)
+        self.style_kv_proj = nn.Linear(self.mfa_dim, self.style_dim)
+        self.style_kv_norm = nn.LayerNorm(self.style_dim)
+        self.style_layers = nn.ModuleList(
+            [
+                _StylePerceiverLayer(self.style_dim, mlp_dim=style_mlp_dim, num_heads=num_heads),
+                _StylePerceiverLayer(self.style_dim, mlp_dim=style_mlp_dim, num_heads=num_heads),
+            ]
+        )
+        self.style_out_norm = nn.LayerNorm(self.style_dim)
+
+        # Branch 3: Physics Anchor -> prosody_stats [B, 16]
+        self.prosody_head = nn.Sequential(
+            nn.Linear(self.mfa_dim + self.style_dim, 64),
+            nn.SiLU(),
+            nn.Linear(64, PROSODY_DIM),
+        )
+
+        # Branch 4: Speaker ID (L2-normalized [B, 192] for alkove-timbre-1 distillation)
+        self.spk_head = nn.Linear(self.mfa_dim, SPK_ID_DIM)
+
+    def forward(self, mel_f0: torch.Tensor) -> ClonerOutput:
+        # mel_f0: [B, 86, T]
+        bsz = mel_f0.shape[0]
+        x = F.silu(self.stem_norm(self.stem(mel_f0.transpose(1, 2))))  # [B, T, 192]
+
+        block_outs: list[torch.Tensor] = []
+        for blk in self.blocks:
+            x = blk(x)
+            block_outs.append(x)
+
+        mfa = self.mfa_norm(F.silu(self.mfa_proj(torch.cat(block_outs, dim=-1))))  # [B, T, 256]
+
+        # Branch 1: Global Timbre -> film_pack
+        timbre_emb = self.timbre_proj(self.asp(mfa))  # [B, 256]
+        film_pack = self.film_head(self.film_bottleneck(timbre_emb))  # [B, 2786]
+
+        # Branch 2: 2-layer 8-Query Style Perceiver -> style_tokens
+        kv = self.style_kv_norm(self.style_kv_proj(mfa))  # [B, T, 192]
+        q = self.style_queries.expand(bsz, -1, -1)  # [B, 8, 192]
+        for layer in self.style_layers:
+            q = layer(q, kv)
+        style_tokens = self.style_out_norm(q)  # [B, 8, 192]
+
+        # Branch 3: Physics Anchor -> prosody_stats
+        prosody_stats = self.prosody_head(torch.cat([timbre_emb, style_tokens.mean(dim=1)], dim=-1))
+
+        # Branch 4: Speaker ID -> L2-normalized [B, 192]
+        spk_id = F.normalize(self.spk_head(timbre_emb), dim=-1, eps=1e-6)
+
+        return ClonerOutput(
+            film_pack=film_pack,
+            style_tokens=style_tokens,
+            prosody_stats=prosody_stats,
+            spk_id=spk_id,
+        )
+
+
+class EndToEndVoiceCloner(nn.Module):
+    """End-to-end ONNX opset-17 cloner: raw 16 kHz audio [B, samples] -> ClonerOutput.
+
+    Wraps `PhysicsFrontEnd86` + `FullVoiceCloner` into a single ONNX graph so browser WASM
+    can feed raw 16 kHz PCM float32 audio directly with zero JS DSP code.
+    """
+
+    INPUT_NAMES: tuple[str, ...] = ("audio",)
+    OUTPUT_NAMES: tuple[str, ...] = ("film_pack", "style_tokens", "prosody_stats", "spk_id")
+
+    def __init__(
+        self,
+        cloner: FullVoiceCloner | None = None,
+        frontend: PhysicsFrontEnd86 | None = None,
+    ) -> None:
+        super().__init__()
+        self.frontend = frontend if frontend is not None else PhysicsFrontEnd86()
+        self.cloner = cloner if cloner is not None else FullVoiceCloner()
+
+    def forward(self, audio: torch.Tensor) -> ClonerOutput:
+        feats, _raw_prosody = self.frontend(audio)
+        return self.cloner(feats)
+
+
 __all__ = [
     "MelF0FeatureExtractor",
+    "PhysicsFrontEnd86",
     "ClonerOutput",
     "AlkoveHybridCloner",
     "CustomConvNeXtCloner",
+    "FullVoiceCloner",
+    "EndToEndVoiceCloner",
     "FrozenV05FiLMBridge",
 ]
