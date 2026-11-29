@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import io
 import json
 import math
 import random
@@ -23,7 +24,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from chotu_tts.models.v05 import ChotuV05Model
+from chotu_tts.models.v05 import ChotuV05Config, ChotuV05Model
 from chotu_tts.v06.cloner import (
     AlkoveHybridCloner,
     ClonerOutput,
@@ -52,6 +53,7 @@ class AblationConfig:
     lr: float = 1e-3
     seed: int = 42
     smoke_test: bool = False
+    max_steps: int = 0
 
 
 def _seed_everything(seed: int) -> None:
@@ -68,10 +70,13 @@ def _deterministic_unit_vec(key: str, dim: int, salt: int) -> np.ndarray:
     return vec / norm
 
 
-def _load_audio_clip(path: Path, sample_rate: int, clip_samples: int, rng: np.random.Generator) -> np.ndarray:
-    import soundfile as sf
-
-    wav, sr = sf.read(str(path), dtype="float32", always_2d=False)
+def _postprocess_wav(
+    wav: np.ndarray,
+    sr: int,
+    sample_rate: int,
+    clip_samples: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
     if wav.ndim > 1:
         wav = wav.mean(axis=-1)
     if sr != sample_rate and len(wav) > 0:
@@ -86,6 +91,25 @@ def _load_audio_clip(path: Path, sample_rate: int, clip_samples: int, rng: np.ra
     else:
         wav = np.pad(wav, (0, clip_samples - len(wav)), mode="constant")
     return wav.astype(np.float32, copy=False)
+
+
+def _load_audio_clip(path: Path, sample_rate: int, clip_samples: int, rng: np.random.Generator) -> np.ndarray:
+    import soundfile as sf
+
+    wav, sr = sf.read(str(path), dtype="float32", always_2d=False)
+    return _postprocess_wav(wav, int(sr), sample_rate, clip_samples, rng)
+
+
+def _decode_audio_bytes(
+    raw_bytes: bytes,
+    sample_rate: int,
+    clip_samples: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    import soundfile as sf
+
+    wav, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=False)
+    return _postprocess_wav(wav, int(sr), sample_rate, clip_samples, rng)
 
 
 def _synth_speaker_utterance(
@@ -117,8 +141,12 @@ def _synth_speaker_utterance(
 class SameSpeakerPairDataset(Dataset):
     """Pairs `(ref_clip, target_clip)` from the same speaker, different utterance.
 
-    Supports LibriTTS-R directory layouts (`<data_dir>/<speaker_id>/**/*.wav`)
-    and a fast deterministic synthetic fallback for `--smoke-test`.
+    Supports:
+      1. Packed `v04_data` format (`audio.ogg.bin`, `audio_offsets.npy`, `audio_lens.npy`,
+         `speaker_id.npy`, `split.npy`, `clip_embs.npy`/`spk_embs.npy`, `alkove_clip_embs.npy`).
+         Uses `split == 0` for `"train"` (seen speakers) and `split == 2` for `"val"` (unseen speakers).
+      2. LibriTTS-R directory layouts (`<data_dir>/<speaker_id>/**/*.wav`).
+      3. Fast deterministic synthetic fallback for `--smoke-test`.
     """
 
     def __init__(
@@ -142,15 +170,118 @@ class SameSpeakerPairDataset(Dataset):
         self._speaker_files: dict[str, list[Path]] = {}
         self._speaker_ids: list[str] = []
         self._pairs: list[tuple[str, int, int]] = []
+        self._mode: str = "synthetic"
         self._use_synthetic = True
+
+        # Packed v04_data fields
+        self._ogg_path: Path | None = None
+        self._audio_offsets: np.ndarray | None = None
+        self._audio_lens: np.ndarray | None = None
+        self._speaker_id_arr: np.ndarray | None = None
+        self._spk_to_clips: dict[int, list[int]] = {}
+        self._clip_embs: np.ndarray | None = None
+        self._spk_embs: np.ndarray | None = None
+        self._alkove_clip_embs: np.ndarray | None = None
+        self._train_rng = np.random.default_rng(self.seed + (0 if split == "train" else 99991))
 
         if not self.smoke_test and data_dir:
             root = Path(data_dir)
             if root.is_dir():
-                self._scan_real_dataset(root)
+                if self._has_v04_packed_files(root):
+                    self._load_v04_packed(root)
+                else:
+                    self._scan_real_dataset(root)
 
         if self._use_synthetic:
             self._build_synthetic_split()
+
+    @staticmethod
+    def _has_v04_packed_files(root: Path) -> bool:
+        required = (
+            "audio.ogg.bin",
+            "audio_offsets.npy",
+            "audio_lens.npy",
+            "speaker_id.npy",
+            "split.npy",
+        )
+        return all((root / name).is_file() for name in required)
+
+    @staticmethod
+    def _l2_normalize_rows(arr: np.ndarray) -> np.ndarray:
+        arr = np.asarray(arr, dtype=np.float32)
+        norms = np.linalg.norm(arr, axis=-1, keepdims=True)
+        return arr / np.maximum(norms, 1e-8)
+
+    def _load_v04_packed(self, root: Path) -> None:
+        self._ogg_path = root / "audio.ogg.bin"
+        self._audio_offsets = np.load(root / "audio_offsets.npy")
+        self._audio_lens = np.load(root / "audio_lens.npy")
+        self._speaker_id_arr = np.load(root / "speaker_id.npy")
+        split_arr = np.load(root / "split.npy")
+
+        n_clips = int(self._audio_offsets.shape[0])
+        clip_embs_path = root / "clip_embs.npy"
+        spk_embs_path = root / "spk_embs.npy"
+        if spk_embs_path.is_file():
+            self._spk_embs = self._l2_normalize_rows(np.load(spk_embs_path))
+        if clip_embs_path.is_file():
+            self._clip_embs = self._l2_normalize_rows(np.load(clip_embs_path))
+        if self._spk_embs is None and self._clip_embs is None:
+            raise FileNotFoundError(
+                f"Expected clip_embs.npy or spk_embs.npy in packed v04_data dir: {root}"
+            )
+
+        alkove_path: Path | None = None
+        if self.alkove_cache is not None:
+            if self.alkove_cache.is_file():
+                alkove_path = self.alkove_cache
+            elif (self.alkove_cache / "alkove_clip_embs.npy").is_file():
+                alkove_path = self.alkove_cache / "alkove_clip_embs.npy"
+            else:
+                raise FileNotFoundError(f"alkove_cache not found: {self.alkove_cache}")
+        elif (root / "alkove_clip_embs.npy").is_file():
+            alkove_path = root / "alkove_clip_embs.npy"
+
+        if alkove_path is None:
+            raise FileNotFoundError(
+                f"Expected alkove_clip_embs.npy in {root} or via --alkove-cache"
+            )
+        alkove_arr = np.load(alkove_path)
+        if alkove_arr.shape != (n_clips, SPK_ID_DIM):
+            raise ValueError(
+                f"alkove_clip_embs shape {alkove_arr.shape} != expected ({n_clips}, {SPK_ID_DIM})"
+            )
+        if np.isnan(alkove_arr).any():
+            raise ValueError(f"alkove_clip_embs contains NaNs: {alkove_path}")
+        self._alkove_clip_embs = self._l2_normalize_rows(alkove_arr)
+
+        target_split = 0 if self.split == "train" else 2
+        clip_indices = np.where(split_arr == target_split)[0]
+        spk_to_clips: dict[int, list[int]] = {}
+        for ci in clip_indices.tolist():
+            spk_int = int(self._speaker_id_arr[ci])
+            spk_to_clips.setdefault(spk_int, []).append(ci)
+
+        valid_spks = sorted(s for s, clips in spk_to_clips.items() if len(clips) >= 2)
+        if not valid_spks:
+            raise ValueError(
+                f"No speakers with >= 2 clips found for split={self.split!r} (code {target_split}) in {root}"
+            )
+
+        self._spk_to_clips = {s: spk_to_clips[s] for s in valid_spks}
+        self._speaker_ids = [f"spk_{s:04d}" for s in valid_spks]
+        self._pairs = []
+        for s in valid_spks:
+            clips = self._spk_to_clips[s]
+            spk_str = f"spk_{s:04d}"
+            n_c = len(clips)
+            for i in range(n_c):
+                ref_ci = clips[i]
+                tgt_ci = clips[(i + 1) % n_c]
+                self._pairs.append((spk_str, ref_ci, tgt_ci))
+
+        self._mode = "v04_packed"
+        self._use_synthetic = False
 
     def _scan_real_dataset(self, root: Path) -> None:
         spk_map: dict[str, list[Path]] = {}
@@ -180,6 +311,7 @@ class SameSpeakerPairDataset(Dataset):
             for i in range(n_files):
                 j = (i + 1) % n_files
                 self._pairs.append((spk, i, j))
+        self._mode = "directory"
         self._use_synthetic = False
 
     def _build_synthetic_split(self) -> None:
@@ -191,6 +323,7 @@ class SameSpeakerPairDataset(Dataset):
             for i in range(utts_per_spk):
                 j = (i + 1) % utts_per_spk
                 self._pairs.append((spk, i, j))
+        self._mode = "synthetic"
         self._use_synthetic = True
 
     def _load_cached_vec(self, spk_id: str, suffix: str, dim: int, salt: int) -> np.ndarray:
@@ -203,30 +336,66 @@ class SameSpeakerPairDataset(Dataset):
                     return arr / norm
         return _deterministic_unit_vec(spk_id, dim=dim, salt=salt)
 
+    def _read_packed_clip(self, clip_idx: int, rng: np.random.Generator) -> np.ndarray:
+        assert self._ogg_path is not None
+        assert self._audio_offsets is not None
+        assert self._audio_lens is not None
+        offset = int(self._audio_offsets[clip_idx])
+        length = int(self._audio_lens[clip_idx])
+        with self._ogg_path.open("rb") as f:
+            f.seek(offset)
+            raw_bytes = f.read(length)
+        return _decode_audio_bytes(raw_bytes, self.sample_rate, self.clip_samples, rng)
+
     def __len__(self) -> int:
         return len(self._pairs)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         spk_id, ref_i, tgt_i = self._pairs[idx]
-        if self._use_synthetic:
+        if self._mode == "v04_packed":
+            assert self._speaker_id_arr is not None
+            assert self._alkove_clip_embs is not None
+            spk_int = int(self._speaker_id_arr[ref_i])
+            if self.split == "train":
+                clips = self._spk_to_clips[spk_int]
+                if len(clips) > 1:
+                    cand = clips[int(self._train_rng.integers(0, len(clips)))]
+                    if cand == ref_i:
+                        cand = tgt_i
+                    tgt_i = cand
+                rng = self._train_rng
+            else:
+                rng = np.random.default_rng(self.seed + idx)
+
+            ref_wav = self._read_packed_clip(ref_i, rng)
+            tgt_wav = self._read_packed_clip(tgt_i, rng)
+
+            if self._spk_embs is not None:
+                voice_vec = self._spk_embs[spk_int]
+            else:
+                assert self._clip_embs is not None
+                voice_vec = self._clip_embs[tgt_i]
+            alkove_emb = self._alkove_clip_embs[ref_i]
+        elif self._mode == "synthetic":
             spk_num = int(spk_id.rsplit("_", 1)[-1])
             ref_wav = _synth_speaker_utterance(spk_num, ref_i, self.sample_rate, self.clip_samples)
             tgt_wav = _synth_speaker_utterance(spk_num, tgt_i, self.sample_rate, self.clip_samples)
+            voice_vec = self._load_cached_vec(spk_id, "_wespeaker", VOICE_VEC_DIM, salt=101)
+            alkove_emb = self._load_cached_vec(spk_id, "_alkove", SPK_ID_DIM, salt=202)
         else:
             files = self._speaker_files[spk_id]
             rng = np.random.default_rng(self.seed + idx)
             ref_wav = _load_audio_clip(files[ref_i], self.sample_rate, self.clip_samples, rng)
             tgt_wav = _load_audio_clip(files[tgt_i], self.sample_rate, self.clip_samples, rng)
-
-        voice_vec = self._load_cached_vec(spk_id, "_wespeaker", VOICE_VEC_DIM, salt=101)
-        alkove_emb = self._load_cached_vec(spk_id, "_alkove", SPK_ID_DIM, salt=202)
+            voice_vec = self._load_cached_vec(spk_id, "_wespeaker", VOICE_VEC_DIM, salt=101)
+            alkove_emb = self._load_cached_vec(spk_id, "_alkove", SPK_ID_DIM, salt=202)
 
         return {
             "speaker_id": spk_id,
             "ref_wav": torch.from_numpy(ref_wav),
             "target_wav": torch.from_numpy(tgt_wav),
-            "voice_vec": torch.from_numpy(voice_vec),
-            "alkove_emb": torch.from_numpy(alkove_emb),
+            "voice_vec": torch.from_numpy(np.ascontiguousarray(voice_vec, dtype=np.float32)),
+            "alkove_emb": torch.from_numpy(np.ascontiguousarray(alkove_emb, dtype=np.float32)),
         }
 
 
@@ -297,16 +466,59 @@ def compute_cloner_losses(
     }
 
 
-def _build_frozen_bridge(v05_ckpt: str) -> FrozenV05FiLMBridge:
+def _load_v05_teacher(v05_ckpt: str) -> ChotuV05Model:
+    """Load a ChotuV05Model teacher checkpoint with strict weight verification."""
+    if not v05_ckpt:
+        return ChotuV05Model()
+
+    ckpt_path = Path(v05_ckpt)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"v0.5 teacher checkpoint not found: {ckpt_path}")
+
+    state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    if isinstance(state, dict) and "pred_state_dict" in state and "vocoder_state_dict" in state:
+        cfg_kwargs: dict[str, Any] = {}
+        valid_fields = {f.name for f in dataclasses.fields(ChotuV05Config)}
+        pred_cfg = state.get("predictor_config") or {}
+        for k, v in pred_cfg.items():
+            if k in valid_fields:
+                cfg_kwargs[k] = v
+        voc_cfg = state.get("vocoder_config") or {}
+        voc_map = {
+            "dim": "voc_dim",
+            "mid_dim": "voc_mid_dim",
+            "head_mid": "head_mid",
+            "latent_dim": "n_latent",
+            "lookahead": "lookahead",
+            "noise_bank_len": "noise_bank_len",
+        }
+        for k, v in voc_cfg.items():
+            mapped = voc_map.get(k, k)
+            if mapped in valid_fields:
+                cfg_kwargs[mapped] = v
+        cfg_kwargs["use_aligner"] = False
+
+        v05_model = ChotuV05Model(ChotuV05Config(**cfg_kwargs))
+        v05_model.predictor.load_state_dict(state["pred_state_dict"], strict=True)
+        v05_model.vocoder.load_state_dict(state["vocoder_state_dict"], strict=True)
+        print(
+            f"[v06] Loaded v0.5 teacher from {ckpt_path} "
+            f"(pred={len(state['pred_state_dict'])} keys, "
+            f"voc={len(state['vocoder_state_dict'])} keys, strict=True)",
+            flush=True,
+        )
+        return v05_model
+
     v05_model = ChotuV05Model()
-    if v05_ckpt:
-        ckpt_path = Path(v05_ckpt)
-        if ckpt_path.is_file():
-            state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-            if isinstance(state, dict) and "model" in state:
-                state = state["model"]
-            v05_model.load_state_dict(state, strict=False)
-    return FrozenV05FiLMBridge(v05_model)
+    if isinstance(state, dict) and "model" in state:
+        state = state["model"]
+    v05_model.load_state_dict(state, strict=True)
+    print(f"[v06] Loaded unified v0.5 teacher from {ckpt_path} (strict=True)", flush=True)
+    return v05_model
+
+
+def _build_frozen_bridge(v05_ckpt: str) -> FrozenV05FiLMBridge:
+    return FrozenV05FiLMBridge(_load_v05_teacher(v05_ckpt))
 
 
 def _forward_cloner(
@@ -376,16 +588,32 @@ def run_arm(arm: str, cfg: AblationConfig) -> dict[str, Any]:
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, drop_last=False)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, drop_last=False)
 
+    print(
+        f"[Arm {arm_key}] model={model_name} params={sum(p.numel() for p in model.parameters()):,d} "
+        f"dataset={train_ds._mode} train_pairs={len(train_ds)} ({len(train_ds._speaker_ids)} spks) "
+        f"val_pairs={len(val_ds)} ({len(val_ds._speaker_ids)} spks) "
+        f"bs={batch_size} clip_samples={clip_samples} hours={cfg.hours}",
+        flush=True,
+    )
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=1e-4)
-    max_steps = 3 if cfg.smoke_test else 10**9
+    if cfg.max_steps > 0:
+        max_steps = cfg.max_steps
+    elif cfg.smoke_test:
+        max_steps = 3
+    else:
+        max_steps = 10**9
     deadline = t_start + max(cfg.hours, 0.0) * 3600.0
 
     model.train()
     steps = 0
     last_loss = 0.0
-    while steps < max_steps and (cfg.smoke_test or time.monotonic() < deadline):
+    last_log_t = t_start
+    while steps < max_steps and (cfg.smoke_test or cfg.max_steps > 0 or time.monotonic() < deadline):
         for batch in train_loader:
-            if steps >= max_steps or (not cfg.smoke_test and time.monotonic() >= deadline):
+            if steps >= max_steps or (
+                not cfg.smoke_test and cfg.max_steps <= 0 and time.monotonic() >= deadline
+            ):
                 break
             ref_wav = batch["ref_wav"]
             tgt_wav = batch["target_wav"]
@@ -413,6 +641,18 @@ def run_arm(arm: str, cfg: AblationConfig) -> dict[str, Any]:
 
             last_loss = float(losses["total"].detach().item())
             steps += 1
+            now = time.monotonic()
+            if steps == 1 or steps % 25 == 0 or (now - last_log_t) >= 30.0 or steps == max_steps:
+                elapsed = max(now - t_start, 1e-6)
+                print(
+                    f"[Arm {arm_key}] step={steps} loss={last_loss:.4f} "
+                    f"film={float(losses['film_loss'].detach().item()):.4f} "
+                    f"pros={float(losses['prosody_loss'].detach().item()):.4f} "
+                    f"spk={float(losses['alkove_loss'].detach().item()):.4f} "
+                    f"speed={steps / elapsed:.2f} step/s elapsed={elapsed:.1f}s",
+                    flush=True,
+                )
+                last_log_t = now
 
     # Held-out unseen-speaker evaluation
     model.eval()
@@ -558,6 +798,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--max-steps", type=int, default=0)
     return parser
 
 
@@ -574,6 +815,7 @@ def main(argv: list[str] | None = None) -> int:
         lr=args.lr,
         seed=args.seed,
         smoke_test=args.smoke_test,
+        max_steps=args.max_steps,
     )
     run_ablation(cfg)
     return 0
