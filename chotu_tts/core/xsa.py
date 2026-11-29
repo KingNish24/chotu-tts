@@ -51,12 +51,11 @@ class ChannelNorm1d(nn.Module):
 
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Apply Rotary Position Embedding (RoPE) to x of shape [B, H, T, D_h]."""
-    x_even = x[..., 0::2]
-    x_odd = x[..., 1::2]
-    out_even = x_even * cos - x_odd * sin
-    out_odd = x_even * sin + x_odd * cos
-    return torch.stack((out_even, out_odd), dim=-1).flatten(-2)
+    """Apply half-split Rotary Position Embedding (RoPE) to x of shape [B, H, T, D_h]."""
+    half = x.shape[-1] // 2
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    return torch.cat((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
 
 
 class RotaryEmbedding(nn.Module):
