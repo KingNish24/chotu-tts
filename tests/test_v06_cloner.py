@@ -609,3 +609,127 @@ def test_train_v06_resume_and_sim_first_smoke(tmp_path: Path) -> None:
     ck_b = torch.load(latest_b, map_location="cpu", weights_only=False)
     # Resumed pred.lf0_mean MUST stay 5.12 (NOT overwritten by data_b's 9.99)
     assert float(ck_b["pred_state_dict"]["lf0_mean"].item()) == pytest.approx(5.12, abs=1e-4)
+
+
+def _write_tiny_globe_refs(globe_dir: Path, n_spks: int = 8) -> None:
+    import io
+
+    import soundfile as sf
+
+    from chotu_tts.v06.extract_globe_refs import SR_16K, select_diverse_unseen_indices
+
+    globe_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(123)
+    accents = ["Indian", "British", "American", "Australian", "Scottish", "Irish", "Canadian", "Filipino"]
+    spk_accents = [accents[i % len(accents)] for i in range(n_spks)]
+    unseen_idx = select_diverse_unseen_indices(spk_accents, n_unseen=2, seed=42)
+    assert len(unseen_idx) == 2
+
+    ogg_chunks = bytearray()
+    a_offs: list[int] = []
+    a_lens: list[int] = []
+    pcm_lens: list[int] = []
+    t = np.arange(int(2.6 * SR_16K), dtype=np.float32) / float(SR_16K)
+
+    for i in range(n_spks):
+        f0_hz = 120.0 + 18.0 * i
+        wav = (0.15 * np.sin(2.0 * np.pi * f0_hz * t)).astype(np.float32)
+        buf = io.BytesIO()
+        sf.write(buf, wav, SR_16K, format="OGG", subtype="VORBIS")
+        b = buf.getvalue()
+        a_offs.append(len(ogg_chunks))
+        a_lens.append(len(b))
+        pcm_lens.append(len(wav))
+        ogg_chunks.extend(b)
+
+    ws_embs = rng.standard_normal((n_spks, 256)).astype(np.float32)
+    ws_embs /= np.linalg.norm(ws_embs, axis=-1, keepdims=True) + 1e-12
+    alk_embs = rng.standard_normal((n_spks, SPK_ID_DIM)).astype(np.float32)
+    alk_embs /= np.linalg.norm(alk_embs, axis=-1, keepdims=True) + 1e-12
+    lf0_means = np.array([float(np.log(120.0 + 18.0 * i)) for i in range(n_spks)], dtype=np.float32)
+    split = np.zeros(n_spks, dtype=np.int32)
+    split[unseen_idx] = 2
+
+    (globe_dir / "audio_16k.ogg.bin").write_bytes(bytes(ogg_chunks))
+    np.save(globe_dir / "audio_offsets.npy", np.array(a_offs, dtype=np.int64))
+    np.save(globe_dir / "audio_lens.npy", np.array(a_lens, dtype=np.int64))
+    np.save(globe_dir / "pcm_lens_16k.npy", np.array(pcm_lens, dtype=np.int64))
+    np.save(globe_dir / "ws_embs.npy", ws_embs)
+    np.save(globe_dir / "alkove_embs.npy", alk_embs)
+    np.save(globe_dir / "lf0_means.npy", lf0_means)
+    np.save(globe_dir / "split.npy", split)
+    (globe_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "num_speakers": n_spks,
+                "num_unique_accents": len(set(spk_accents)),
+                "unseen_speaker_indices": unseen_idx,
+                "accents": {a: spk_accents.count(a) for a in sorted(set(spk_accents))},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_v06_cross_text_sim_smoke(tmp_path: Path) -> None:
+    from chotu_tts.v06.extract_globe_refs import SR_16K, compute_mean_voiced_lf0_16k
+    from chotu_tts.v06.train_v06_12h import V06TrainConfig, train_v06_12h
+    from chotu_tts.v06.train_v06_sim import main as sim_main
+
+    # Quick F0 check on a clean 200 Hz sine wave
+    t = np.arange(SR_16K, dtype=np.float32) / float(SR_16K)
+    lf0_est = compute_mean_voiced_lf0_16k((0.2 * np.sin(2.0 * np.pi * 200.0 * t)).astype(np.float32))
+    assert lf0_est is not None and abs(lf0_est - np.log(200.0)) < 0.08
+
+    v04_dir = tmp_path / "v04"
+    globe_dir = tmp_path / "globe_refs"
+    base_ckpt_dir = tmp_path / "base_ckpt"
+    sim_ckpt_dir = tmp_path / "sim_ckpt"
+    _write_tiny_v04_dataset(v04_dir, lf0_mean=5.25)
+    _write_tiny_globe_refs(globe_dir, n_spks=8)
+
+    # Create a tiny base v0.6 checkpoint to resume from
+    res_base = train_v06_12h(
+        V06TrainConfig(
+            data_dir=v04_dir,
+            ckpt_dir=base_ckpt_dir,
+            export_dir=tmp_path / "exp_base",
+            s0_hours=0.0,
+            s1_hours=0.1,
+            no_upload=True,
+            smoke_test=True,
+            seed=11,
+        )
+    )
+    resume_ckpt = Path(res_base["latest_ckpt"])
+    assert resume_ckpt.is_file()
+
+    # Run 4-step (2 even + 2 odd) cross-text similarity smoke via CLI
+    sim_main(
+        [
+            "--v04-dir",
+            str(v04_dir),
+            "--globe-dir",
+            str(globe_dir),
+            "--ckpt-dir",
+            str(sim_ckpt_dir),
+            "--resume",
+            str(resume_ckpt),
+            "--hours",
+            "0.1",
+            "--eval-every",
+            "4",
+            "--no-upload",
+            "--smoke-test",
+        ]
+    )
+
+    sim_latest = sim_ckpt_dir / "v06_sim_latest.pt"
+    sim_best = sim_ckpt_dir / "v06_sim_best.pt"
+    assert sim_latest.is_file()
+    assert sim_best.is_file()
+    ck = torch.load(sim_latest, map_location="cpu", weights_only=False)
+    assert ck["step"] == 4
+    assert float(ck["pred_state_dict"]["lf0_mean"].item()) == pytest.approx(5.25, abs=1e-4)
+    assert "globe_unseen_ws_cos" in ck["eval_metrics"]
+    assert "v04_unseen_utmos" in ck["eval_metrics"]
