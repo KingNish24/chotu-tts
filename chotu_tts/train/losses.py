@@ -343,7 +343,11 @@ def forward_utmos_diff(utmos: nn.Module | None, wav_24k: torch.Tensor, sr: int =
     if utmos is None:
         return wav_24k.new_tensor(4.0)
     wav_16k = _resample_24k_to_16k(wav_24k)
-    return utmos(wav_16k, sr).mean()
+    utmos_dtype = next(utmos.parameters()).dtype
+    if utmos_dtype == torch.bfloat16:
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            return utmos(wav_16k.to(torch.bfloat16), sr).float().mean()
+    return utmos(wav_16k.to(utmos_dtype), sr).float().mean()
 
 
 @torch.no_grad()
@@ -352,4 +356,8 @@ def score_utmos_full_24k(utmos: nn.Module | None, wav_24k: torch.Tensor) -> floa
     if utmos is None:
         return 0.0
     wav_16k = _resample_24k_to_16k(wav_24k)
-    return float(utmos(wav_16k, 16000).mean().item())
+    utmos_dtype = next(utmos.parameters()).dtype
+    if utmos_dtype == torch.bfloat16:
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            return float(utmos(wav_16k.to(torch.bfloat16), 16000).float().mean().item())
+    return float(utmos(wav_16k.to(utmos_dtype), 16000).float().mean().item())

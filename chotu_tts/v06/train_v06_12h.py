@@ -568,6 +568,20 @@ def train_v06_12h(cfg: V06TrainConfig) -> dict[str, Any]:
                     flush=True,
                 )
 
+        # Persist Stage 0 cloner checkpoint so Stage 0 is never lost on restart
+        s0_ckpt = cfg.ckpt_dir / "v06_s0_cloner.pt"
+        s0_ckpt.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "cloner_config": cloner.get_config() if hasattr(cloner, "get_config") else {},
+                "cloner_state_dict": {k: v.detach().cpu().clone() for k, v in cloner.state_dict().items()},
+                "stage": "stage0",
+                "step": s0_step,
+            },
+            s0_ckpt,
+        )
+        print(f"[v0.6 S0] DONE step={s0_step} -> saved {s0_ckpt} | RSS={get_rss_mb():.1f}MB", flush=True)
+
         del opt_s0, teacher_film_mod
         trim_memory()
 
