@@ -363,12 +363,19 @@ def _export_cloner_models(
     bench_audio_3s: np.ndarray,
     threads: int = 2,
 ) -> tuple[dict[str, Any], dict[str, Any], int]:
-    """Export `EndToEndVoiceCloner` to FP32 + INT8 ONNX (opset 17, Opt #4, 0 ConvInteger)."""
-    from chotu_tts.v06.cloner import EndToEndVoiceCloner
+    """Export cloner (`EndToEndVoiceCloner` or `EndToEndReDimCAMCloner`) to FP32 + INT8 ONNX."""
+    if cloner_cfg.get("cloner_arch") == "redim_cam":
+        from chotu_tts.v06.redim_cloner import EndToEndReDimCAMCloner, ReDimCAMCloner
 
-    init_sig = inspect.signature(EndToEndVoiceCloner.__init__)
-    valid_cfg = {k: v for k, v in cloner_cfg.items() if k in init_sig.parameters}
-    cloner = EndToEndVoiceCloner(**valid_cfg).eval()
+        inner_sig = inspect.signature(ReDimCAMCloner.__init__)
+        valid_cfg = {k: v for k, v in cloner_cfg.items() if k in inner_sig.parameters}
+        cloner: nn.Module = EndToEndReDimCAMCloner(cloner=ReDimCAMCloner(**valid_cfg)).eval()
+    else:
+        from chotu_tts.v06.cloner import EndToEndVoiceCloner
+
+        init_sig = inspect.signature(EndToEndVoiceCloner.__init__)
+        valid_cfg = {k: v for k, v in cloner_cfg.items() if k in init_sig.parameters}
+        cloner = EndToEndVoiceCloner(**valid_cfg).eval()
     _load_cloner_state_dict(cloner, cloner_sd)
     n_cloner_params = int(sum(p.numel() for p in cloner.parameters()))
 
@@ -902,6 +909,11 @@ def export_v06_all(
     }
     (out_p / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
 
+    cloner_label = (
+        "EndToEndReDimCAMCloner"
+        if cloner_cfg.get("cloner_arch") == "redim_cam"
+        else "PhysicsFrontEnd86` + `FullVoiceCloner"
+    )
     readme = f"""---
 license: apache-2.0
 tags:
@@ -915,7 +927,7 @@ tags:
 
 # Chotu TTS v0.6
 
-Ultra-tiny **end-to-end zero-shot voice cloning + streaming CPU TTS** with a built-in neural voice cloner (`PhysicsFrontEnd86` + `FullVoiceCloner`, `{n_cloner_params:,}` params), style-token cross-attention TTS (`{tts_params['total']:,}` params), standard `ai.onnx` opset 17, **`0` `ConvInteger`**, and **`9.1 KB` `.chotuvp` VoicePacks**.
+Ultra-tiny **end-to-end zero-shot voice cloning + streaming CPU TTS** with a built-in neural voice cloner (`{cloner_label}`, `{n_cloner_params:,}` params), style-token cross-attention TTS (`{tts_params['total']:,}` params), standard `ai.onnx` opset 17, **`0` `ConvInteger`**, and **`9.1 KB` `.chotuvp` VoicePacks**.
 
 ## Model Files
 

@@ -733,3 +733,127 @@ def test_v06_cross_text_sim_smoke(tmp_path: Path) -> None:
     assert float(ck["pred_state_dict"]["lf0_mean"].item()) == pytest.approx(5.25, abs=1e-4)
     assert "globe_unseen_ws_cos" in ck["eval_metrics"]
     assert "v04_unseen_utmos" in ck["eval_metrics"]
+
+
+def test_redim_cam_cloner_shapes_cmvn_and_onnx(tmp_path: Path) -> None:
+    import time
+
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    from chotu_tts.v06.redim_cloner import (
+        EndToEndReDimCAMCloner,
+        PhysicsFrontEnd86CMVN,
+        ReDimCAMCloner,
+    )
+
+    torch.manual_seed(42)
+    cloner = ReDimCAMCloner().eval()
+    params = sum(p.numel() for p in cloner.parameters())
+    assert 1_400_000 <= params <= 2_400_000, f"ReDimCAMCloner params {params} outside 1.4M..2.4M"
+    assert cloner.get_config()["cloner_arch"] == "redim_cam"
+
+    frontend = PhysicsFrontEnd86CMVN().eval()
+    e2e = EndToEndReDimCAMCloner(cloner=cloner, frontend=frontend).eval()
+    assert e2e.get_config()["cloner_arch"] == "redim_cam"
+
+    # 1) CMVN gain invariance: scaling audio by 3x produces near-identical mel
+    t = torch.arange(48000, dtype=torch.float32) / 16000.0
+    wav_base = (0.15 * torch.sin(2.0 * np.pi * 180.0 * t) + 0.05 * torch.randn(48000)).unsqueeze(0)
+    wav_3x = wav_base * 3.0
+    with torch.no_grad():
+        feats_1x, _ = frontend(wav_base)
+        feats_3x, _ = frontend(wav_3x)
+    mel_1x = feats_1x[:, :80, :]
+    mel_3x = feats_3x[:, :80, :]
+    # Per-channel mean should be ~0 after CMVN
+    assert float(mel_1x.mean(dim=-1).abs().max().item()) < 1e-5
+    # Scaling by 3x should keep CMVN mel near-identical
+    assert float((mel_1x - mel_3x).abs().mean().item()) < 1e-2
+
+    # 2) Exact drop-in output shapes & forward_with_ws
+    with torch.no_grad():
+        out = e2e(wav_base)
+        out_ws, ws_emb = e2e.forward_with_ws(wav_base)
+
+    for a, b in zip(out, out_ws, strict=True):
+        assert torch.allclose(a, b, atol=1e-6)
+    assert out.film_pack.shape == (1, FILM_PACK_DIM)
+    assert out.style_tokens.shape == (1, *STYLE_TOKENS_SHAPE)
+    assert float(out.style_tokens.abs().max().item()) == 0.0
+    assert out.prosody_stats.shape == (1, PROSODY_DIM)
+    assert out.spk_id.shape == (1, SPK_ID_DIM)
+    assert torch.allclose(out.spk_id.norm(dim=-1), torch.ones(1), atol=1e-4)
+    assert ws_emb.shape == (1, 256)
+    assert torch.allclose(ws_emb.norm(dim=-1), torch.ones(1), atol=1e-4)
+
+    # 3) ONNX opset-17 export + INT8 quantization (< 2.6 MB, 0 ConvInteger, ORT parity, CPU ms)
+    raw_fp32 = tmp_path / "redim_cam_raw.onnx"
+    fp32_path = tmp_path / "redim_cam_fp32.onnx"
+    with torch.no_grad():
+        torch.onnx.export(
+            e2e,
+            (wav_base,),
+            str(raw_fp32),
+            **_onnx_export_kwargs(
+                input_names=list(EndToEndReDimCAMCloner.INPUT_NAMES),
+                output_names=list(EndToEndReDimCAMCloner.OUTPUT_NAMES),
+                dynamic_axes={
+                    "audio": {0: "B", 1: "samples"},
+                    "film_pack": {0: "B"},
+                    "style_tokens": {0: "B"},
+                    "prosody_stats": {0: "B"},
+                    "spk_id": {0: "B"},
+                },
+                opset_version=17,
+                do_constant_folding=True,
+            ),
+        )
+    optimize_onnx_graph(raw_fp32, fp32_path, run_ort_basic=True, opset=17)
+    assert count_conv_integer(fp32_path) == 0
+
+    sess_fp32 = ort.InferenceSession(str(fp32_path), providers=["CPUExecutionProvider"])
+    ort_fp32 = sess_fp32.run(None, {"audio": wav_base.numpy()})
+    for pt_t, ort_a in zip(out, ort_fp32, strict=True):
+        assert ort_a.shape == tuple(pt_t.shape)
+        np.testing.assert_allclose(ort_a, pt_t.numpy(), atol=2e-4, rtol=2e-4)
+
+    # Dynamic batch & length check (B=2, 1.5s)
+    wav_b2 = torch.randn(2, 24000, dtype=torch.float32) * 0.1
+    with torch.no_grad():
+        pt_b2 = e2e(wav_b2)
+    ort_b2 = sess_fp32.run(None, {"audio": wav_b2.numpy()})
+    for pt_t, ort_a in zip(pt_b2, ort_b2, strict=True):
+        assert ort_a.shape == tuple(pt_t.shape)
+        np.testing.assert_allclose(ort_a, pt_t.numpy(), atol=2e-4, rtol=2e-4)
+
+    # INT8 dynamic quantization (MatMul/Gemm only -> 0 ConvInteger)
+    int8_raw = tmp_path / "redim_cam_int8_raw.onnx"
+    int8_path = tmp_path / "redim_cam_int8.onnx"
+    quantize_dynamic(
+        model_input=str(fp32_path),
+        model_output=str(int8_raw),
+        weight_type=QuantType.QUInt8,
+        op_types_to_quantize=["MatMul", "Gemm"],
+    )
+    optimize_onnx_graph(int8_raw, int8_path, run_ort_basic=False, opset=17)
+    assert count_conv_integer(int8_path) == 0
+    int8_mb = int8_path.stat().st_size / (1024.0 * 1024.0)
+    assert int8_mb < 2.6, f"INT8 ONNX size {int8_mb:.2f} MB exceeded 2.6 MB budget"
+
+    sess_int8 = ort.InferenceSession(str(int8_path), providers=["CPUExecutionProvider"])
+    # Warmup + measure 3s clip CPU latency
+    wav_np = wav_base.numpy()
+    ort_int8 = sess_int8.run(None, {"audio": wav_np})
+    for pt_t, ort_a in zip(out, ort_int8, strict=True):
+        assert ort_a.shape == tuple(pt_t.shape)
+        assert np.isfinite(ort_a).all()
+    # Cosine similarity of INT8 vs FP32 spk_id should be very high
+    cos_spk = float(np.dot(ort_int8[3][0], out.spk_id[0].numpy()))
+    assert cos_spk > 0.98, f"INT8 spk_id cosine {cos_spk:.4f} too low"
+
+    n_runs = 5
+    t0 = time.perf_counter()
+    for _ in range(n_runs):
+        sess_int8.run(None, {"audio": wav_np})
+    cpu_ms = (time.perf_counter() - t0) * 1000.0 / n_runs
+    assert cpu_ms > 0.0

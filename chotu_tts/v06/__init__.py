@@ -13,6 +13,11 @@ from chotu_tts.v06.cloner import (
     PhysicsFrontEnd86,
 )
 from chotu_tts.v06.export_cloner import export_cloner_onnx
+from chotu_tts.v06.redim_cloner import (
+    EndToEndReDimCAMCloner,
+    PhysicsFrontEnd86CMVN,
+    ReDimCAMCloner,
+)
 from chotu_tts.v06.voicepack import (
     FILM_PACK_DIM,
     PROSODY_DIM,
@@ -36,6 +41,9 @@ __all__ = [
     "CustomConvNeXtCloner",
     "FullVoiceCloner",
     "EndToEndVoiceCloner",
+    "PhysicsFrontEnd86CMVN",
+    "ReDimCAMCloner",
+    "EndToEndReDimCAMCloner",
     "FrozenV05FiLMBridge",
     "export_cloner_onnx",
 ]
