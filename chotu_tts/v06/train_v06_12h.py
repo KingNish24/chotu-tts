@@ -90,6 +90,7 @@ class V06TrainConfig:
     ckpt_dir: Path = Path("checkpoints/v06")
     export_dir: Path = Path("exports/chotu_v06")
     v05_ckpt: Path | None = None
+    resume_ckpt: Path | None = None
     repo_id: str = "KingNish/Chotu-TTS-v0.6"
     space_dir: str = ""
     space_repo_id: str = "KingNish/Chotu-TTS"
@@ -98,17 +99,43 @@ class V06TrainConfig:
     batch_size: int = 4
     crop_frames: int = 64
     eval_every: int = 2000
+    sim_first: bool = True
     utmos_every: int = 4
-    utmos_weight: float = 1.4
-    wav_spk_every: int = 4
-    wav_spk_offset: int = 2
-    wav_spk_weight: float = 1.5
+    utmos_weight: float = 0.8
+    wav_spk_every: int = 2
+    wav_spk_offset: int = 1
+    wav_spk_weight: float = 3.0
+    f0_spk_weight: float = 1.5
     alkove_weight: float = 0.4
+    alkove_infonce_weight: float = 0.6
+    infonce_temp: float = 0.07
     style_dropout: float = 0.30
+    export_mid_train: bool = False
     threads: int = 2
     seed: int = 42
     no_upload: bool = False
     smoke_test: bool = False
+
+
+def masked_speaker_infonce_loss(
+    emb_pred: torch.Tensor,
+    emb_tgt: torch.Tensor,
+    spk_ids: torch.Tensor | Sequence[int] | np.ndarray,
+    temperature: float = 0.07,
+) -> torch.Tensor:
+    """Speaker-aware InfoNCE loss masking same-speaker off-diagonal pairs with -1e9."""
+    bsz = emb_pred.shape[0]
+    if bsz == 0:
+        return emb_pred.sum() * 0.0
+    p = F.normalize(emb_pred, p=2, dim=-1)
+    t = F.normalize(emb_tgt, p=2, dim=-1)
+    sim = (p @ t.T) / max(float(temperature), 1e-6)
+    sids = torch.as_tensor(spk_ids, device=emb_pred.device, dtype=torch.long)
+    same_spk = sids.unsqueeze(1) == sids.unsqueeze(0)
+    eye = torch.eye(bsz, dtype=torch.bool, device=emb_pred.device)
+    sim = sim.masked_fill(same_spk & (~eye), -1e9)
+    labels = torch.arange(bsz, device=emb_pred.device, dtype=torch.long)
+    return F.cross_entropy(sim, labels)
 
 
 def _compute_speaker_lf0_means(ds: V04Dataset, global_lf0_mean: float) -> np.ndarray:
@@ -479,12 +506,23 @@ def train_v06_12h(cfg: V06TrainConfig) -> dict[str, Any]:
     all_spk_to_clips = _build_speaker_clip_index(ds, np.arange(len(ds.speaker_id)))
 
     cloner = EndToEndVoiceCloner()
+    resuming = cfg.resume_ckpt is not None
+    if resuming:
+        if not cfg.resume_ckpt.is_file():
+            raise FileNotFoundError(f"Resume checkpoint not found: {cfg.resume_ckpt}")
+        ck_s0 = torch.load(cfg.resume_ckpt, map_location="cpu", weights_only=False)
+        if "cloner_state_dict" in ck_s0:
+            cloner.load_state_dict(ck_s0["cloner_state_dict"], strict=False)
+            print(f"[v0.6 resume] Loaded cloner_state_dict from {cfg.resume_ckpt}", flush=True)
+        del ck_s0
+        trim_memory()
+
     bs = 2 if cfg.smoke_test else cfg.batch_size
     crop_f = 32 if cfg.smoke_test else cfg.crop_frames
-    s0_budget_s = cfg.s0_hours * 3600.0
-    s1_budget_s = cfg.s1_hours * 3600.0
-    s0_max_steps = 2 if cfg.smoke_test else 10_000_000
-    s1_max_steps = 2 if cfg.smoke_test else 10_000_000
+    s0_budget_s = max(0.0, cfg.s0_hours) * 3600.0
+    s1_budget_s = max(0.0, cfg.s1_hours) * 3600.0
+    s0_max_steps = 0 if cfg.s0_hours <= 0.0 else (2 if cfg.smoke_test else 10_000_000)
+    s1_max_steps = 0 if cfg.s1_hours <= 0.0 else (2 if cfg.smoke_test else 10_000_000)
     eval_every = 2 if cfg.smoke_test else cfg.eval_every
     eval_max_clips = 1 if cfg.smoke_test else 8
 
@@ -495,128 +533,166 @@ def train_v06_12h(cfg: V06TrainConfig) -> dict[str, Any]:
         # =====================================================================
         # STAGE 0: Train EndToEndVoiceCloner against frozen v0.5 FiLM + alkove + prosody
         # =====================================================================
-        teacher_film_mod = _load_frozen_v05_teacher(cfg.v05_ckpt)
-        cloner_params = [p for p in cloner.cloner.parameters() if p.requires_grad]
-        opt_s0 = torch.optim.AdamW(cloner_params, lr=3.0e-4, betas=(0.9, 0.98), weight_decay=1e-4)
+        if s0_max_steps > 0 and not stop_requested:
+            teacher_film_mod = _load_frozen_v05_teacher(cfg.v05_ckpt)
+            cloner_params = [p for p in cloner.cloner.parameters() if p.requires_grad]
+            opt_s0 = torch.optim.AdamW(cloner_params, lr=3.0e-4, betas=(0.9, 0.98), weight_decay=1e-4)
 
-        cloner.train()
-        t_s0 = time.perf_counter()
-        s0_step = 0
-        print(
-            f"[v0.6 S0] Starting Cloner pretrain | budget={cfg.s0_hours:.2f}h | "
-            f"teacher_v05={'YES' if teacher_film_mod is not None else 'NO'} | "
-            f"alkove={'YES' if alkove_embs is not None else 'NO'} | RSS={get_rss_mb():.1f}MB",
-            flush=True,
-        )
-
-        while s0_step < s0_max_steps and not stop_requested:
-            if not cfg.smoke_test and (time.perf_counter() - t_s0) >= s0_budget_s:
-                break
-            s0_step += 1
-            prog = (
-                (s0_step / s0_max_steps)
-                if cfg.smoke_test
-                else min(1.0, (time.perf_counter() - t_s0) / max(s0_budget_s, 1.0))
-            )
-            cos_f = 0.5 * (1.0 + math.cos(math.pi * prog))
-            opt_s0.param_groups[0]["lr"] = 3.0e-5 + (3.0e-4 - 3.0e-5) * cos_f
-
-            cids = rng.choice(
-                ds.train_idx,
-                size=min(bs, len(ds.train_idx)),
-                replace=len(ds.train_idx) < bs,
-                p=ds.balanced_probs,
-            )
-            ref_16k, _ref_cids = _sample_same_speaker_ref_audio_16k(
-                ds, cids, train_spk_to_clips, rng, min_sec=1.5, max_sec=3.0, augment=True
+            cloner.train()
+            t_s0 = time.perf_counter()
+            s0_step = 0
+            print(
+                f"[v0.6 S0] Starting Cloner pretrain | budget={cfg.s0_hours:.2f}h | "
+                f"resume={'YES' if resuming else 'NO'} | sim_first={'YES' if cfg.sim_first else 'NO'} | "
+                f"teacher_v05={'YES' if teacher_film_mod is not None else 'NO'} | "
+                f"alkove={'YES' if alkove_embs is not None else 'NO'} | RSS={get_rss_mb():.1f}MB",
+                flush=True,
             )
 
-            with torch.no_grad():
-                feats, raw_prosody = cloner.frontend(ref_16k)
-            out = cloner.cloner(feats)
+            while s0_step < s0_max_steps and not stop_requested:
+                if not cfg.smoke_test and (time.perf_counter() - t_s0) >= s0_budget_s:
+                    break
+                s0_step += 1
+                prog = (
+                    (s0_step / s0_max_steps)
+                    if cfg.smoke_test
+                    else min(1.0, (time.perf_counter() - t_s0) / max(s0_budget_s, 1.0))
+                )
+                cos_f = 0.5 * (1.0 + math.cos(math.pi * prog))
+                opt_s0.param_groups[0]["lr"] = 3.0e-5 + (3.0e-4 - 3.0e-5) * cos_f
 
-            l_prosody = F.mse_loss(out.prosody_stats, raw_prosody.detach())
-            loss_s0 = 0.5 * l_prosody
-
-            if teacher_film_mod is not None:
-                vv_np = np.stack([ds.spk_embs[int(ds.speaker_id[int(ci)])] for ci in cids], axis=0).astype(np.float32)
-                vv_t = torch.from_numpy(vv_np)
-                with torch.no_grad():
-                    t_film = concat_film_pack(*teacher_film_mod(vv_t))
-                l_film_l1 = F.l1_loss(out.film_pack, t_film)
-                l_film_cos = (1.0 - F.cosine_similarity(out.film_pack, t_film, dim=-1)).mean()
-                loss_s0 = loss_s0 + 1.5 * l_film_l1 + 0.5 * l_film_cos
-            else:
-                loss_s0 = loss_s0 + 1e-3 * out.film_pack.pow(2).mean()
-
-            if alkove_embs is not None:
-                alk_np = np.stack([alkove_embs[int(ci)] for ci in cids], axis=0)
-                alk_t = torch.from_numpy(alk_np)
-                l_alk = (1.0 - (out.spk_id * alk_t).sum(dim=-1)).mean()
-                loss_s0 = loss_s0 + 1.0 * l_alk
-
-            opt_s0.zero_grad(set_to_none=True)
-            loss_s0.backward()
-            torch.nn.utils.clip_grad_norm_(cloner_params, 2.0)
-            opt_s0.step()
-
-            if s0_step % 500 == 0:
-                trim_memory()
-                print(
-                    f"[v0.6 S0 step {s0_step:05d}] loss={float(loss_s0.item()):.4f} "
-                    f"prosody={float(l_prosody.item()):.4f} RSS={get_rss_mb():.1f}MB",
-                    flush=True,
+                cids = rng.choice(
+                    ds.train_idx,
+                    size=min(bs, len(ds.train_idx)),
+                    replace=len(ds.train_idx) < bs,
+                    p=ds.balanced_probs,
+                )
+                batch_spk_ids = [int(ds.speaker_id[int(ci)]) for ci in cids]
+                ref_16k, _ref_cids = _sample_same_speaker_ref_audio_16k(
+                    ds, cids, train_spk_to_clips, rng, min_sec=1.5, max_sec=3.0, augment=True
                 )
 
-        # Persist Stage 0 cloner checkpoint so Stage 0 is never lost on restart
-        s0_ckpt = cfg.ckpt_dir / "v06_s0_cloner.pt"
-        s0_ckpt.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(
-            {
-                "cloner_config": cloner.get_config() if hasattr(cloner, "get_config") else {},
-                "cloner_state_dict": {k: v.detach().cpu().clone() for k, v in cloner.state_dict().items()},
-                "stage": "stage0",
-                "step": s0_step,
-            },
-            s0_ckpt,
-        )
-        print(f"[v0.6 S0] DONE step={s0_step} -> saved {s0_ckpt} | RSS={get_rss_mb():.1f}MB", flush=True)
+                with torch.no_grad():
+                    feats, raw_prosody = cloner.frontend(ref_16k)
+                out = cloner.cloner(feats)
 
-        del opt_s0, teacher_film_mod
-        trim_memory()
+                l_prosody = F.mse_loss(out.prosody_stats, raw_prosody.detach())
+                loss_s0 = 0.5 * l_prosody
+
+                if teacher_film_mod is not None:
+                    vv_np = np.stack([ds.spk_embs[sid] for sid in batch_spk_ids], axis=0).astype(np.float32)
+                    vv_t = torch.from_numpy(vv_np)
+                    with torch.no_grad():
+                        t_film = concat_film_pack(*teacher_film_mod(vv_t))
+                    l_film_l1 = F.l1_loss(out.film_pack, t_film)
+                    l_film_cos = (1.0 - F.cosine_similarity(out.film_pack, t_film, dim=-1)).mean()
+                    loss_s0 = loss_s0 + 1.5 * l_film_l1 + 0.5 * l_film_cos
+                else:
+                    loss_s0 = loss_s0 + 1e-3 * out.film_pack.pow(2).mean()
+
+                if alkove_embs is not None:
+                    alk_np = np.stack([alkove_embs[int(ci)] for ci in cids], axis=0)
+                    alk_t = torch.from_numpy(alk_np)
+                    l_alk = (1.0 - (out.spk_id * alk_t).sum(dim=-1)).mean()
+                    loss_s0 = loss_s0 + 1.0 * l_alk
+                    if cfg.sim_first:
+                        l_alk_nce = masked_speaker_infonce_loss(
+                            out.spk_id, alk_t, batch_spk_ids, temperature=cfg.infonce_temp
+                        )
+                        loss_s0 = loss_s0 + cfg.alkove_infonce_weight * l_alk_nce
+
+                opt_s0.zero_grad(set_to_none=True)
+                loss_s0.backward()
+                torch.nn.utils.clip_grad_norm_(cloner_params, 2.0)
+                opt_s0.step()
+
+                if s0_step % 500 == 0:
+                    trim_memory()
+                    print(
+                        f"[v0.6 S0 step {s0_step:05d}] loss={float(loss_s0.item()):.4f} "
+                        f"prosody={float(l_prosody.item()):.4f} RSS={get_rss_mb():.1f}MB",
+                        flush=True,
+                    )
+
+            # Persist Stage 0 cloner checkpoint so Stage 0 is never lost on restart
+            s0_ckpt = cfg.ckpt_dir / "v06_s0_cloner.pt"
+            s0_ckpt.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "cloner_config": cloner.get_config() if hasattr(cloner, "get_config") else {},
+                    "cloner_state_dict": {k: v.detach().cpu().clone() for k, v in cloner.state_dict().items()},
+                    "stage": "stage0",
+                    "step": s0_step,
+                },
+                s0_ckpt,
+            )
+            print(f"[v0.6 S0] DONE step={s0_step} -> saved {s0_ckpt} | RSS={get_rss_mb():.1f}MB", flush=True)
+
+            del opt_s0, teacher_film_mod
+            trim_memory()
+        else:
+            print(f"[v0.6 S0] Skipped (--s0-hours={cfg.s0_hours:.2f}) | RSS={get_rss_mb():.1f}MB", flush=True)
 
         # =====================================================================
-        # STAGE 1: Joint EndToEndVoiceCloner + ChotuV06Model (warm-started from v0.5)
+        # STAGE 1: Joint EndToEndVoiceCloner + ChotuV06Model
         # =====================================================================
         model = ChotuV06Model(ChotuV06Config())
-        if cfg.v05_ckpt is not None and cfg.v05_ckpt.is_file():
-            model.warmstart_from_v05(cfg.v05_ckpt)
-            print(f"[v0.6 S1] Warm-started ChotuV06Model from {cfg.v05_ckpt}", flush=True)
-
         pred = model.predictor
         voc = model.vocoder
-
-        # Apply v04 meta.json global stats AFTER any warmstart
-        with torch.no_grad():
-            if hasattr(pred, "lf0_mean"):
-                pred.lf0_mean.fill_(lf0_mean)
-            if hasattr(pred, "lf0_std"):
-                pred.lf0_std.fill_(lf0_std)
-            if hasattr(pred, "mcep_mean"):
-                pred.mcep_mean.copy_(torch.from_numpy(mcep_mean))
-            if hasattr(pred, "mcep_std"):
-                pred.mcep_std.copy_(torch.from_numpy(mcep_std))
-
         mas = MASAligner(enc_dim=96, feat_dim=N_MCEP + 2, align_dim=64, prior_scaling=1.0)
         disc = CombinedDiscriminators()
-        if cfg.v05_ckpt is not None and cfg.v05_ckpt.is_file():
-            ck = torch.load(cfg.v05_ckpt, map_location="cpu", weights_only=False)
+
+        if resuming and cfg.resume_ckpt is not None:
+            ck = torch.load(cfg.resume_ckpt, map_location="cpu", weights_only=False)
+            if "pred_state_dict" in ck:
+                pred.load_state_dict(ck["pred_state_dict"], strict=False)
+            if "vocoder_state_dict" in ck:
+                voc.load_state_dict(ck["vocoder_state_dict"], strict=False)
             if "mas_state_dict" in ck:
                 mas.load_state_dict(ck["mas_state_dict"], strict=False)
             if "disc_state_dict" in ck:
                 disc.load_state_dict(ck["disc_state_dict"], strict=False)
+            # Keep pred.lf0_mean / lf0_std / mcep_mean / mcep_std from resumed checkpoint
+            if hasattr(pred, "lf0_mean"):
+                lf0_mean = float(pred.lf0_mean.item())
+            if hasattr(pred, "lf0_std"):
+                lf0_std = float(pred.lf0_std.item())
+            if hasattr(pred, "mcep_mean"):
+                mcep_mean = pred.mcep_mean.detach().cpu().numpy().astype(np.float32)
+            if hasattr(pred, "mcep_std"):
+                mcep_std = pred.mcep_std.detach().cpu().numpy().astype(np.float32)
+            spk_lf0_means = _compute_speaker_lf0_means(ds, lf0_mean)
+            print(
+                f"[v0.6 S1] Resumed pred/voc/mas/disc from {cfg.resume_ckpt} "
+                f"(preserved lf0_mean={lf0_mean:.4f}, lf0_std={lf0_std:.4f})",
+                flush=True,
+            )
             del ck
             trim_memory()
+        else:
+            if cfg.v05_ckpt is not None and cfg.v05_ckpt.is_file():
+                model.warmstart_from_v05(cfg.v05_ckpt)
+                print(f"[v0.6 S1] Warm-started ChotuV06Model from {cfg.v05_ckpt}", flush=True)
+
+            # Apply dataset meta.json global stats AFTER any v0.5 warmstart (not when resuming)
+            with torch.no_grad():
+                if hasattr(pred, "lf0_mean"):
+                    pred.lf0_mean.fill_(lf0_mean)
+                if hasattr(pred, "lf0_std"):
+                    pred.lf0_std.fill_(lf0_std)
+                if hasattr(pred, "mcep_mean"):
+                    pred.mcep_mean.copy_(torch.from_numpy(mcep_mean))
+                if hasattr(pred, "mcep_std"):
+                    pred.mcep_std.copy_(torch.from_numpy(mcep_std))
+
+            if cfg.v05_ckpt is not None and cfg.v05_ckpt.is_file():
+                ck = torch.load(cfg.v05_ckpt, map_location="cpu", weights_only=False)
+                if "mas_state_dict" in ck:
+                    mas.load_state_dict(ck["mas_state_dict"], strict=False)
+                if "disc_state_dict" in ck:
+                    disc.load_state_dict(ck["disc_state_dict"], strict=False)
+                del ck
+                trim_memory()
 
         for p in mas.parameters():
             p.requires_grad_(False)
@@ -654,9 +730,28 @@ def train_v06_12h(cfg: V06TrainConfig) -> dict[str, Any]:
         disc.train()
 
         t_s1 = time.perf_counter()
+        t_log = t_s1
         s1_step = 0
+        log_steps = 0
+        log_g_sum = 0.0
+        log_ws_cos_sum = 0.0
+        log_ws_cnt = 0
+        log_nce_sum = 0.0
+        log_nce_cnt = 0
+        log_alk_sum = 0.0
+        log_alk_cnt = 0
+        log_mos_sum = 0.0
+        log_mos_cnt = 0
+        wav_spk_every = max(1, cfg.wav_spk_every)
+        wav_spk_offset = cfg.wav_spk_offset % wav_spk_every
+        utmos_every = max(1, cfg.utmos_every)
+
         print(
             f"[v0.6 S1] Starting Joint E2E training | budget={cfg.s1_hours:.2f}h | "
+            f"sim_first={'YES' if cfg.sim_first else 'NO'} | "
+            f"wav_spk_every={wav_spk_every} (w={cfg.wav_spk_weight:.2f}) | "
+            f"utmos_every={utmos_every} (w={cfg.utmos_weight:.2f}) | "
+            f"f0_spk_w={cfg.f0_spk_weight:.2f} | "
             f"ws_pt={'YES' if ws_pt is not None else 'NO'} | utmos={'YES' if utmos is not None else 'NO'} | "
             f"RSS={get_rss_mb():.1f}MB",
             flush=True,
@@ -685,7 +780,8 @@ def train_v06_12h(cfg: V06TrainConfig) -> dict[str, Any]:
             )
             bs_cur = len(cids)
             fb = prepare_full_batch(ds, cids, pad_id, lf0_mean, lf0_std, mcep_mean, mcep_std, rng, noise_std=0.02)
-            lf0_spk_tgt = torch.tensor([spk_lf0_means[c["speaker_id"]] for c in fb["clips"]], dtype=torch.float32)
+            batch_spk_ids = [int(c["speaker_id"]) for c in fb["clips"]]
+            lf0_spk_tgt = torch.tensor([spk_lf0_means[sid] for sid in batch_spk_ids], dtype=torch.float32)
 
             ref_16k, _ = _sample_same_speaker_ref_audio_16k(
                 ds, cids, train_spk_to_clips, rng, min_sec=1.5, max_sec=3.0, augment=True
@@ -788,7 +884,7 @@ def train_v06_12h(cfg: V06TrainConfig) -> dict[str, Any]:
                 + 1.5 * l_mcep
                 + 1.0 * l_c0
                 + 1.5 * l_f0
-                + 0.5 * l_f0_spk
+                + cfg.f0_spk_weight * l_f0_spk
                 + 0.3 * l_bap
                 + 0.2 * l_voi
                 + 0.3 * l_dur
@@ -797,26 +893,82 @@ def train_v06_12h(cfg: V06TrainConfig) -> dict[str, Any]:
                 + gan_w * (0.15 * adv + 0.5 * fm_l)
             )
 
-            # Alkove distillation (w=0.4)
+            # Alkove distillation (cosine + masked speaker InfoNCE when sim_first)
             if alkove_embs is not None:
                 alk_np = np.stack([alkove_embs[int(ci)] for ci in cids], axis=0)
                 alk_t = torch.from_numpy(alk_np)
                 l_alk = (1.0 - (cloner_out.spk_id * alk_t).sum(dim=-1)).mean()
                 g_loss = g_loss + cfg.alkove_weight * l_alk
+                log_alk_sum += float(l_alk.item())
+                log_alk_cnt += 1
+                if cfg.sim_first:
+                    l_alk_nce = masked_speaker_infonce_loss(
+                        cloner_out.spk_id, alk_t, batch_spk_ids, temperature=cfg.infonce_temp
+                    )
+                    g_loss = g_loss + cfg.alkove_infonce_weight * l_alk_nce
+                    log_nce_sum += float(l_alk_nce.item())
+                    log_nce_cnt += 1
 
-            # Staggered WavWeSpeaker (every 4, offset=2, w=1.5) & UTMOS (every 4, offset=0, w=1.4)
-            if ws_pt is not None and (s1_step % cfg.wav_spk_every == cfg.wav_spk_offset):
+            # WavWeSpeaker similarity-first loss (cosine + 0.5 * masked speaker InfoNCE)
+            if ws_pt is not None and (s1_step % wav_spk_every == wav_spk_offset):
                 emb_pred = ws_pt(wav_pred)
-                l_wav_spk = (1.0 - (emb_pred * fb["voice_vec"]).sum(dim=-1)).mean()
+                emb_ref = fb["voice_vec"]
+                ws_cos = F.cosine_similarity(emb_pred, emb_ref, dim=-1).mean()
+                l_wav_cos = 1.0 - ws_cos
+                if cfg.sim_first:
+                    l_wav_nce = masked_speaker_infonce_loss(
+                        emb_pred, emb_ref, batch_spk_ids, temperature=cfg.infonce_temp
+                    )
+                    l_wav_spk = l_wav_cos + 0.5 * l_wav_nce
+                    log_nce_sum += float(l_wav_nce.item())
+                    log_nce_cnt += 1
+                else:
+                    l_wav_spk = l_wav_cos
                 g_loss = g_loss + cfg.wav_spk_weight * l_wav_spk
-            elif utmos is not None and (s1_step % cfg.utmos_every == 0):
+                log_ws_cos_sum += float(ws_cos.item())
+                log_ws_cnt += 1
+
+            # Moderate UTMOS quality anchor (staggered on multiples of utmos_every)
+            if utmos is not None and (s1_step % utmos_every == 0):
                 bi = int(rng.integers(0, bs_cur))
                 mos = forward_utmos_diff(utmos, wav_pred[bi : bi + 1], 16000)
                 g_loss = g_loss + cfg.utmos_weight * F.relu(4.5 - mos)
+                log_mos_sum += float(mos.item())
+                log_mos_cnt += 1
 
             g_loss.backward()
             torch.nn.utils.clip_grad_norm_(voc_params + pred_params + cloner_params, 2.0)
             opt_g.step()
+
+            log_steps += 1
+            log_g_sum += float(g_loss.item())
+
+            if s1_step % 100 == 0:
+                now = time.perf_counter()
+                elapsed_m = (now - t_s1) / 60.0
+                sps = log_steps / max(now - t_log, 1e-6)
+                avg_g = log_g_sum / max(log_steps, 1)
+                avg_ws = log_ws_cos_sum / log_ws_cnt if log_ws_cnt > 0 else 0.0
+                avg_nce = log_nce_sum / log_nce_cnt if log_nce_cnt > 0 else 0.0
+                avg_alk = log_alk_sum / log_alk_cnt if log_alk_cnt > 0 else 0.0
+                avg_mos = log_mos_sum / log_mos_cnt if log_mos_cnt > 0 else 0.0
+                print(
+                    f"[v0.6 S1 step {s1_step:05d} | {elapsed_m:5.1f}m] {sps:.2f} step/s | "
+                    f"g={avg_g:.3f} ws_cos={avg_ws:.3f} infonce={avg_nce:.3f} "
+                    f"alk={avg_alk:.3f} mos={avg_mos:.2f} RSS={get_rss_mb():.1f}MB",
+                    flush=True,
+                )
+                t_log = now
+                log_steps = 0
+                log_g_sum = 0.0
+                log_ws_cos_sum = 0.0
+                log_ws_cnt = 0
+                log_nce_sum = 0.0
+                log_nce_cnt = 0
+                log_alk_sum = 0.0
+                log_alk_cnt = 0
+                log_mos_sum = 0.0
+                log_mos_cnt = 0
 
             if s1_step % 500 == 0:
                 trim_memory()
@@ -840,16 +992,17 @@ def train_v06_12h(cfg: V06TrainConfig) -> dict[str, Any]:
                     flush=True,
                 )
 
-                # Isolated subprocess export (--no-upload) during training
-                _run_export_subprocess(
-                    ckpt_path=best_ckpt,
-                    data_dir=cfg.data_dir,
-                    export_dir=cfg.export_dir,
-                    repo_id=cfg.repo_id,
-                    space_dir=cfg.space_dir,
-                    space_repo_id=cfg.space_repo_id,
-                    upload=False,
-                )
+                # Opt-in mid-training export only (disabled by default to prevent fork()+OpenMP deadlocks)
+                if cfg.export_mid_train and not cfg.smoke_test:
+                    _run_export_subprocess(
+                        ckpt_path=best_ckpt,
+                        data_dir=cfg.data_dir,
+                        export_dir=cfg.export_dir,
+                        repo_id=cfg.repo_id,
+                        space_dir=cfg.space_dir,
+                        space_repo_id=cfg.space_repo_id,
+                        upload=False,
+                    )
 
                 cloner.train()
                 pred.train()
@@ -861,7 +1014,8 @@ def train_v06_12h(cfg: V06TrainConfig) -> dict[str, Any]:
     # =========================================================================
     # STAGE 2: Final Auto-Export & Upload (isolated subprocess with HF_TOKEN)
     # =========================================================================
-    if best_ckpt.is_file() and not cfg.no_upload and not cfg.smoke_test:
+    trim_memory()
+    if best_ckpt.is_file() and not cfg.smoke_test:
         _run_export_subprocess(
             ckpt_path=best_ckpt,
             data_dir=cfg.data_dir,
@@ -869,7 +1023,7 @@ def train_v06_12h(cfg: V06TrainConfig) -> dict[str, Any]:
             repo_id=cfg.repo_id,
             space_dir=cfg.space_dir,
             space_repo_id=cfg.space_repo_id,
-            upload=True,
+            upload=not cfg.no_upload,
         )
 
     return {
@@ -887,6 +1041,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--ckpt-dir", type=Path, default=Path("checkpoints/v06"))
     ap.add_argument("--export-dir", type=Path, default=Path("exports/chotu_v06"))
     ap.add_argument("--v05-ckpt", type=Path, default=None, help="Path to v05r_best.pt for FiLM teacher & warmstart.")
+    ap.add_argument("--resume", type=Path, default=None, help="Path to existing v0.6 checkpoint to resume from.")
     ap.add_argument("--repo-id", type=str, default="KingNish/Chotu-TTS-v0.6")
     ap.add_argument("--space-dir", type=str, default="")
     ap.add_argument("--space-repo-id", type=str, default="KingNish/Chotu-TTS")
@@ -895,6 +1050,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--crop-frames", type=int, default=64)
     ap.add_argument("--eval-every", type=int, default=2000)
+    ap.add_argument("--sim-first", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--wav-spk-every", type=int, default=2)
+    ap.add_argument("--wav-spk-weight", type=float, default=3.0)
+    ap.add_argument("--utmos-weight", type=float, default=0.8)
+    ap.add_argument("--f0-spk-weight", type=float, default=1.5)
+    ap.add_argument("--infonce-temp", type=float, default=0.07)
+    ap.add_argument("--export-mid-train", action="store_true")
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--no-upload", action="store_true")
@@ -907,6 +1069,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             ckpt_dir=args.ckpt_dir,
             export_dir=args.export_dir,
             v05_ckpt=args.v05_ckpt,
+            resume_ckpt=args.resume,
             repo_id=args.repo_id,
             space_dir=args.space_dir,
             space_repo_id=args.space_repo_id,
@@ -915,6 +1078,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             batch_size=args.batch_size,
             crop_frames=args.crop_frames,
             eval_every=args.eval_every,
+            sim_first=args.sim_first,
+            wav_spk_every=args.wav_spk_every,
+            wav_spk_weight=args.wav_spk_weight,
+            utmos_weight=args.utmos_weight,
+            f0_spk_weight=args.f0_spk_weight,
+            infonce_temp=args.infonce_temp,
+            export_mid_train=args.export_mid_train,
             threads=args.threads,
             seed=args.seed,
             no_upload=args.no_upload,
@@ -927,4 +1097,4 @@ if __name__ == "__main__":
     main()
 
 
-__all__ = ["V06TrainConfig", "train_v06_12h", "main"]
+__all__ = ["V06TrainConfig", "masked_speaker_infonce_loss", "train_v06_12h", "main"]

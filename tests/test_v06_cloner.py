@@ -422,3 +422,190 @@ def test_chotu_v06_model_warmstart_from_v05_and_streaming_onnx(tmp_path: Path) -
     ort_stream = sess.run(None, feeds)
     assert ort_stream[0].shape == tuple(pt_stream[0].shape)
     np.testing.assert_allclose(ort_stream[0], pt_stream[0].numpy(), atol=5e-3, rtol=5e-3)
+
+
+def test_masked_speaker_infonce_loss() -> None:
+    from chotu_tts.v06.train_v06_12h import masked_speaker_infonce_loss
+
+    torch.manual_seed(21)
+    # 1) All samples from the SAME speaker -> off-diagonals masked -> loss == 0.0
+    emb_a = torch.randn(4, 64, dtype=torch.float32)
+    emb_b = torch.randn(4, 64, dtype=torch.float32)
+    loss_same_all = masked_speaker_infonce_loss(emb_a, emb_b, spk_ids=[7, 7, 7, 7], temperature=0.07)
+    assert torch.isfinite(loss_same_all)
+    assert float(loss_same_all.item()) == pytest.approx(0.0, abs=1e-6)
+
+    # 2) Same-speaker off-diagonal entry does NOT push same-speaker pairs apart
+    # Construct 3 orthogonal speaker unit vectors
+    u = torch.eye(3, 64, dtype=torch.float32)
+    # Batch: [spk0, spk0, spk1, spk2]
+    emb_tgt = torch.stack([u[0], u[0], u[1], u[2]], dim=0)
+    emb_pred_same = emb_tgt.clone().requires_grad_(True)
+    loss_masked = masked_speaker_infonce_loss(emb_pred_same, emb_tgt, spk_ids=[0, 0, 1, 2], temperature=0.07)
+    # Compare with unmasked (all distinct IDs): unmasked penalizes (0, 1) collision heavily (~log(2) extra)
+    loss_unmasked = masked_speaker_infonce_loss(emb_pred_same.detach(), emb_tgt, spk_ids=[0, 99, 1, 2], temperature=0.07)
+    assert float(loss_masked.item()) < float(loss_unmasked.item()) - 0.1
+
+    # 3) Lower loss when aligned vs shuffled across distinct speakers + valid gradients
+    distinct_tgt = torch.stack([u[0], u[1], u[2]], dim=0)
+    aligned_pred = distinct_tgt.clone().requires_grad_(True)
+    shuffled_pred = torch.stack([u[1], u[2], u[0]], dim=0)
+    loss_aligned = masked_speaker_infonce_loss(aligned_pred, distinct_tgt, spk_ids=[0, 1, 2], temperature=0.07)
+    loss_shuffled = masked_speaker_infonce_loss(shuffled_pred, distinct_tgt, spk_ids=[0, 1, 2], temperature=0.07)
+    assert float(loss_aligned.item()) < float(loss_shuffled.item())
+
+    loss_aligned.backward()
+    assert aligned_pred.grad is not None
+    assert torch.isfinite(aligned_pred.grad).all()
+    assert float(aligned_pred.grad.abs().sum().item()) > 0.0
+
+
+def _write_tiny_v04_dataset(data_dir: Path, lf0_mean: float = 5.05) -> None:
+    import io
+
+    import soundfile as sf
+
+    from chotu_tts.train.data import FS, HOP, N_BAP, N_MCEP, VOICE_DIM
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(99)
+
+    # 6 clips across 3 speakers: 4 train (spk 0,0,1,1), 1 seen_eval (spk 0), 1 unseen_eval (spk 2)
+    spk_ids = np.array([0, 0, 1, 1, 0, 2], dtype=np.int64)
+    splits = np.array([0, 0, 0, 0, 1, 2], dtype=np.int64)
+    n_clips = len(spk_ids)
+    n_spks = 3
+    n_frames = 40  # 40 * 600 = 24000 samples (1.0s at 24 kHz)
+    n_samples = n_frames * HOP
+    n_phonemes = 8
+
+    ids_list, p_offs = [], [0]
+    lf0_list, voi_list, mcep_list, bap_list, f_offs = [], [], [], [], [0]
+    a_offs, a_lens, pcm_lens = [], [], []
+    ogg_chunks = bytearray()
+
+    t = np.arange(n_samples, dtype=np.float32) / float(FS)
+    for ci in range(n_clips):
+        ids_list.append(rng.integers(1, 50, size=n_phonemes, dtype=np.int64))
+        p_offs.append(p_offs[-1] + n_phonemes)
+
+        lf0_list.append(np.full((n_frames,), lf0_mean + 0.05 * spk_ids[ci], dtype=np.float32))
+        voi_list.append(np.ones((n_frames,), dtype=np.float32))
+        mcep_list.append(rng.normal(0.0, 0.2, size=(n_frames, N_MCEP)).astype(np.float32))
+        bap_list.append(rng.normal(-2.0, 0.2, size=(n_frames, N_BAP)).astype(np.float32))
+        f_offs.append(f_offs[-1] + n_frames)
+
+        freq = 150.0 + 40.0 * spk_ids[ci]
+        wav = (0.2 * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
+        buf = io.BytesIO()
+        sf.write(buf, wav, FS, format="OGG", subtype="VORBIS")
+        raw = buf.getvalue()
+        a_offs.append(len(ogg_chunks))
+        a_lens.append(len(raw))
+        pcm_lens.append(n_samples)
+        ogg_chunks.extend(raw)
+
+    spk_embs = rng.standard_normal((n_spks, VOICE_DIM)).astype(np.float32)
+    spk_embs /= np.linalg.norm(spk_embs, axis=-1, keepdims=True) + 1e-12
+    clip_embs = np.stack([spk_embs[s] for s in spk_ids], axis=0).astype(np.float32)
+    alk_embs = rng.standard_normal((n_clips, SPK_ID_DIM)).astype(np.float32)
+    alk_embs /= np.linalg.norm(alk_embs, axis=-1, keepdims=True) + 1e-12
+
+    np.save(data_dir / "ids.npy", np.concatenate(ids_list))
+    np.save(data_dir / "phoneme_offsets.npy", np.array(p_offs, dtype=np.int64))
+    np.save(data_dir / "log_f0.npy", np.concatenate(lf0_list))
+    np.save(data_dir / "voicing.npy", np.concatenate(voi_list))
+    np.save(data_dir / "mcep.npy", np.concatenate(mcep_list, axis=0))
+    np.save(data_dir / "bap.npy", np.concatenate(bap_list, axis=0))
+    np.save(data_dir / "frame_offsets.npy", np.array(f_offs, dtype=np.int64))
+    np.save(data_dir / "clip_embs.npy", clip_embs)
+    np.save(data_dir / "spk_embs.npy", spk_embs)
+    np.save(data_dir / "alkove_clip_embs.npy", alk_embs)
+    np.save(data_dir / "speaker_id.npy", spk_ids)
+    np.save(data_dir / "split.npy", splits)
+    np.save(data_dir / "audio_offsets.npy", np.array(a_offs, dtype=np.int64))
+    np.save(data_dir / "audio_lens.npy", np.array(a_lens, dtype=np.int64))
+    np.save(data_dir / "pcm_lens.npy", np.array(pcm_lens, dtype=np.int64))
+    (data_dir / "audio.ogg.bin").write_bytes(bytes(ogg_chunks))
+
+    meta = {
+        "pad_id": 178,
+        "global_stats": {
+            "log_f0_mean": float(lf0_mean),
+            "log_f0_std": 0.35,
+            "mcep_mean": [0.0] * N_MCEP,
+            "mcep_std": [1.0] * N_MCEP,
+        },
+    }
+    (data_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+def test_train_v06_resume_and_sim_first_smoke(tmp_path: Path) -> None:
+    from chotu_tts.v06.train_v06_12h import V06TrainConfig, main, train_v06_12h
+
+    data_a = tmp_path / "data_a"
+    ckpt_a = tmp_path / "ckpt_a"
+    _write_tiny_v04_dataset(data_a, lf0_mean=5.12)
+
+    # 1) Initial 2-step smoke with sim_first=True
+    res1 = train_v06_12h(
+        V06TrainConfig(
+            data_dir=data_a,
+            ckpt_dir=ckpt_a,
+            export_dir=tmp_path / "exp_a",
+            s0_hours=0.1,
+            s1_hours=0.1,
+            sim_first=True,
+            no_upload=True,
+            smoke_test=True,
+            seed=7,
+        )
+    )
+    latest_a = Path(res1["latest_ckpt"])
+    best_a = Path(res1["best_ckpt"])
+    assert latest_a.is_file()
+    assert best_a.is_file()
+    ck_a = torch.load(latest_a, map_location="cpu", weights_only=False)
+    assert float(ck_a["pred_state_dict"]["lf0_mean"].item()) == pytest.approx(5.12, abs=1e-4)
+
+    # 2) Resume onto a NEW dataset with shifted stats via CLI (--resume --sim-first --s0-hours 0.0)
+    data_b = tmp_path / "data_b"
+    ckpt_b = tmp_path / "ckpt_b"
+    _write_tiny_v04_dataset(data_b, lf0_mean=9.99)
+
+    main(
+        [
+            "--data-dir",
+            str(data_b),
+            "--ckpt-dir",
+            str(ckpt_b),
+            "--export-dir",
+            str(tmp_path / "exp_b"),
+            "--resume",
+            str(latest_a),
+            "--s0-hours",
+            "0.0",
+            "--s1-hours",
+            "0.1",
+            "--sim-first",
+            "--wav-spk-every",
+            "2",
+            "--wav-spk-weight",
+            "3.0",
+            "--utmos-weight",
+            "0.8",
+            "--f0-spk-weight",
+            "1.5",
+            "--infonce-temp",
+            "0.07",
+            "--no-upload",
+            "--smoke-test",
+        ]
+    )
+
+    latest_b = ckpt_b / "v06_latest.pt"
+    assert latest_b.is_file()
+    assert not (ckpt_b / "v06_s0_cloner.pt").exists()
+    ck_b = torch.load(latest_b, map_location="cpu", weights_only=False)
+    # Resumed pred.lf0_mean MUST stay 5.12 (NOT overwritten by data_b's 9.99)
+    assert float(ck_b["pred_state_dict"]["lf0_mean"].item()) == pytest.approx(5.12, abs=1e-4)
