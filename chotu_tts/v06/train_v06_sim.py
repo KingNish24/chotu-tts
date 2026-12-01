@@ -38,6 +38,7 @@ if hasattr(os, "sched_getaffinity"):
             pass
 
 import argparse
+import inspect
 import io
 import json
 import math
@@ -76,6 +77,7 @@ from chotu_tts.train.losses import (
     trim_memory,
 )
 from chotu_tts.v06.cloner import EndToEndVoiceCloner
+from chotu_tts.v06.redim_cloner import EndToEndReDimCAMCloner, ReDimCAMCloner
 from chotu_tts.v06.train_v06_12h import (
     CLONER_SR,
     _augment_ref_audio_16k,
@@ -101,18 +103,22 @@ class V06SimTrainConfig:
     ckpt_dir: Path = Path("checkpoints/v06_sim")
     export_dir: Path = Path("exports/chotu_v06_sim")
     resume_ckpt: Path | None = None
+    v05_ckpt: Path | None = None
     repo_id: str = "KingNish/Chotu-TTS-v0.6"
     space_dir: str = ""
     space_repo_id: str = "KingNish/Chotu-TTS"
     hours: float = 2.0
     batch_size: int = 4
     crop_frames: int = 64
+    min_crop_sec: float = 3.0
+    max_crop_sec: float = 6.0
     eval_every: int = 1000
-    ws_weight: float = 3.0
+    ws_weight: float = 3.5
     alk_weight: float = 0.6
     pitch_weight: float = 1.0
     utmos_weight: float = 0.8
     utmos_floor: float = 4.3
+    cloner_lr: float = 3.0e-5
     infonce_temp: float = 0.07
     style_dropout: float = 0.30
     threads: int = 2
@@ -265,7 +271,7 @@ def _build_predicted_crop_expansion(
 
 @torch.no_grad()
 def _evaluate_v04_unseen(
-    cloner: EndToEndVoiceCloner,
+    cloner: EndToEndVoiceCloner | EndToEndReDimCAMCloner,
     pred: nn.Module,
     voc: nn.Module,
     ds: V04Dataset,
@@ -337,7 +343,7 @@ def _evaluate_v04_unseen(
 
 @torch.no_grad()
 def _evaluate_globe_unseen(
-    cloner: EndToEndVoiceCloner,
+    cloner: EndToEndVoiceCloner | EndToEndReDimCAMCloner,
     pred: nn.Module,
     voc: nn.Module,
     globe_ds: GlobeRefsDataset,
@@ -423,8 +429,6 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
     t_global = time.perf_counter()
 
     cfg.ckpt_dir.mkdir(parents=True, exist_ok=True)
-    best_ckpt = cfg.ckpt_dir / "v06_sim_best.pt"
-    latest_ckpt = cfg.ckpt_dir / "v06_sim_latest.pt"
 
     v04_ds = V04Dataset(cfg.v04_dir)
     globe_ds = GlobeRefsDataset(cfg.globe_dir)
@@ -440,27 +444,59 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
     train_spk_to_clips = _build_speaker_clip_index(v04_ds, v04_ds.train_idx)
     all_spk_to_clips = _build_speaker_clip_index(v04_ds, np.arange(len(v04_ds.speaker_id)))
 
-    cloner = EndToEndVoiceCloner()
+    is_redim = False
+    cloner: EndToEndVoiceCloner | EndToEndReDimCAMCloner = EndToEndVoiceCloner()
     model = ChotuV06Model(ChotuV06Config())
     pred = model.predictor
     voc = model.vocoder
     mas = MASAligner(enc_dim=96, feat_dim=N_MCEP + 2, align_dim=64, prior_scaling=1.0)
     disc = CombinedDiscriminators()
 
+    has_mas = False
+    has_disc = False
     if cfg.resume_ckpt is not None:
         if not cfg.resume_ckpt.is_file():
             raise FileNotFoundError(f"Resume checkpoint not found: {cfg.resume_ckpt}")
         ck = torch.load(cfg.resume_ckpt, map_location="cpu", weights_only=False)
+        cloner_cfg = ck.get("cloner_config", {})
+        if isinstance(cloner_cfg, dict) and cloner_cfg.get("cloner_arch") == "redim_cam":
+            is_redim = True
+            inner_sig = inspect.signature(ReDimCAMCloner.__init__)
+            valid_cfg = {k: v for k, v in cloner_cfg.items() if k in inner_sig.parameters}
+            cloner = EndToEndReDimCAMCloner(cloner=ReDimCAMCloner(**valid_cfg))
         if "cloner_state_dict" in ck:
             cloner.load_state_dict(ck["cloner_state_dict"], strict=False)
         if "pred_state_dict" in ck:
             pred.load_state_dict(ck["pred_state_dict"], strict=False)
+        elif cfg.v05_ckpt is not None and cfg.v05_ckpt.is_file():
+            model.warmstart_from_v05(cfg.v05_ckpt)
+            print(f"[v0.6 sim] Warm-started predictor/vocoder from v05 fallback: {cfg.v05_ckpt}", flush=True)
         if "vocoder_state_dict" in ck:
             voc.load_state_dict(ck["vocoder_state_dict"], strict=False)
         if "mas_state_dict" in ck:
             mas.load_state_dict(ck["mas_state_dict"], strict=False)
+            has_mas = True
         if "disc_state_dict" in ck:
             disc.load_state_dict(ck["disc_state_dict"], strict=False)
+            has_disc = True
+        # Fallback to --v05-ckpt for mas/disc if missing from --resume
+        if (not has_mas or not has_disc) and cfg.v05_ckpt is not None and cfg.v05_ckpt.is_file():
+            ck_v05 = torch.load(cfg.v05_ckpt, map_location="cpu", weights_only=False)
+            loaded_fb: list[str] = []
+            if not has_mas and "mas_state_dict" in ck_v05:
+                mas.load_state_dict(ck_v05["mas_state_dict"], strict=False)
+                has_mas = True
+                loaded_fb.append("mas")
+            if not has_disc and "disc_state_dict" in ck_v05:
+                disc.load_state_dict(ck_v05["disc_state_dict"], strict=False)
+                has_disc = True
+                loaded_fb.append("disc")
+            if loaded_fb:
+                print(
+                    f"[v0.6 sim] Loaded fallback {'/'.join(loaded_fb)} from {cfg.v05_ckpt}",
+                    flush=True,
+                )
+            del ck_v05
         # Preserve pred.lf0_mean / lf0_std / mcep_mean / mcep_std from resumed checkpoint
         if hasattr(pred, "lf0_mean"):
             lf0_mean = float(pred.lf0_mean.item())
@@ -471,7 +507,8 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
         if hasattr(pred, "mcep_std"):
             mcep_std = pred.mcep_std.detach().cpu().numpy().astype(np.float32)
         print(
-            f"[v0.6 sim] Resumed cloner/pred/voc/mas/disc from {cfg.resume_ckpt} "
+            f"[v0.6 sim] Resumed cloner({'redim_cam' if is_redim else 'convnext'})/pred/voc "
+            f"(mas={'OK' if has_mas else 'init'}, disc={'OK' if has_disc else 'init'}) from {cfg.resume_ckpt} "
             f"(preserved lf0_mean={lf0_mean:.4f}, lf0_std={lf0_std:.4f})",
             flush=True,
         )
@@ -488,6 +525,10 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
             if hasattr(pred, "mcep_std"):
                 pred.mcep_std.copy_(torch.from_numpy(mcep_std))
 
+    ckpt_prefix = "v06_redim_joint" if is_redim else "v06_sim"
+    best_ckpt = cfg.ckpt_dir / f"{ckpt_prefix}_best.pt"
+    latest_ckpt = cfg.ckpt_dir / f"{ckpt_prefix}_latest.pt"
+
     spk_lf0_means = _compute_speaker_lf0_means(v04_ds, lf0_mean)
 
     for p in mas.parameters():
@@ -499,9 +540,10 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
     ws_onnx_path = cfg.v04_dir / WESPEAKER_FILE
     if not ws_onnx_path.is_file():
         ws_onnx_path = cfg.globe_dir / WESPEAKER_FILE
-    if ws_onnx_path.is_file() and not cfg.smoke_test:
+    load_eval_models = (not cfg.smoke_test) or (len(v04_ds.train_idx) >= 50)
+    if ws_onnx_path.is_file() and load_eval_models:
         ws_pt = WeSpeakerResNet34PT(onnx_path=ws_onnx_path, orig_sr=FS, freeze=True)
-    utmos = None if cfg.smoke_test else load_utmos_bf16()
+    utmos = load_utmos_bf16() if load_eval_models else None
 
     criterion = OvernightLoss(sr=FS)
 
@@ -511,11 +553,12 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
     for p in cloner_params + pred_params + voc_params:
         p.requires_grad_(True)
 
+    cloner_min_lr = min(1.0e-5, 0.15 * cfg.cloner_lr)
     opt_g = torch.optim.AdamW(
         [
             {"params": voc_params, "lr": 6.0e-5},
             {"params": pred_params, "lr": 4.0e-5},
-            {"params": cloner_params, "lr": 8.0e-5},
+            {"params": cloner_params, "lr": cfg.cloner_lr},
         ],
         betas=(0.8, 0.99),
         weight_decay=1e-4,
@@ -576,7 +619,7 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
             cos_f = 0.5 * (1.0 + math.cos(math.pi * prog))
             opt_g.param_groups[0]["lr"] = 8.0e-6 + (6.0e-5 - 8.0e-6) * cos_f
             opt_g.param_groups[1]["lr"] = 5.0e-6 + (4.0e-5 - 5.0e-6) * cos_f
-            opt_g.param_groups[2]["lr"] = 1.0e-5 + (8.0e-5 - 1.0e-5) * cos_f
+            opt_g.param_groups[2]["lr"] = cloner_min_lr + (cfg.cloner_lr - cloner_min_lr) * cos_f
             opt_d.param_groups[0]["lr"] = 2.0e-5 + (1.2e-4 - 2.0e-5) * cos_f
 
             if step % 2 == 0:
@@ -597,7 +640,13 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
                 lf0_spk_tgt = torch.tensor([spk_lf0_means[sid] for sid in batch_spk_ids], dtype=torch.float32)
 
                 ref_16k, _ = _sample_same_speaker_ref_audio_16k(
-                    v04_ds, cids, train_spk_to_clips, rng, min_sec=1.5, max_sec=3.0, augment=True
+                    v04_ds,
+                    cids,
+                    train_spk_to_clips,
+                    rng,
+                    min_sec=cfg.min_crop_sec,
+                    max_sec=cfg.max_crop_sec,
+                    augment=True,
                 )
                 with torch.no_grad():
                     feats, raw_prosody = cloner.frontend(ref_16k)
@@ -719,6 +768,14 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
                     alk_cos = (cloner_out.spk_id * alk_t).sum(dim=-1).mean()
                     g_loss = g_loss + 0.4 * (1.0 - alk_cos)
 
+                # UTMOS guard on even (v04) steps every 4 steps so LibriTTS-R stays >= 4.0 UTMOS
+                if utmos is not None and (step % 4 == 0):
+                    bi = int(rng.integers(0, bs_cur))
+                    mos = forward_utmos_diff(utmos, wav_pred[bi : bi + 1], 16000)
+                    g_loss = g_loss + cfg.utmos_weight * F.relu(cfg.utmos_floor - mos)
+                    log_mos_sum += float(mos.item())
+                    log_mos_cnt += 1
+
                 g_loss.backward()
                 torch.nn.utils.clip_grad_norm_(voc_params + pred_params + cloner_params, 2.0)
                 opt_g.step()
@@ -727,7 +784,9 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
                 # ODD STEP (50%): GLOBE val+test Cross-Text Cloning Loop
                 # =============================================================
                 odd_count += 1
-                gb = globe_ds.sample_batch(bs, rng, min_sec=1.5, max_sec=3.0, augment=True)
+                gb = globe_ds.sample_batch(
+                    bs, rng, min_sec=cfg.min_crop_sec, max_sec=cfg.max_crop_sec, augment=True
+                )
                 bs_cur = len(gb["spk_ids"])
 
                 # Pick B DIFFERENT phoneme sequences from v04_data
@@ -864,7 +923,7 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
                 log_mos_sum = 0.0
                 log_mos_cnt = 0
 
-            if step % 500 == 0:
+            if step % 200 == 0:
                 trim_memory()
 
             if step % eval_every == 0 or step == max_steps or stop_requested:
@@ -888,8 +947,8 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
                 score = (
                     0.35 * ev["v04_unseen_utmos"]
                     + 0.35 * ev["globe_unseen_utmos"]
-                    + 1.50 * ev["globe_unseen_ws_cos"]
-                    + 1.00 * ev["v04_unseen_ws_cos"]
+                    + 0.60 * ev["v04_unseen_ws_cos"]
+                    + 0.80 * ev["globe_unseen_ws_cos"]
                 )
                 elapsed = time.perf_counter() - t_global
                 _save_v06_ckpt(latest_ckpt, cloner, pred, voc, mas, disc, ev, "sim", step, elapsed)
@@ -944,18 +1003,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--ckpt-dir", type=Path, default=Path("checkpoints/v06_sim"))
     ap.add_argument("--export-dir", type=Path, default=Path("exports/chotu_v06_sim"))
     ap.add_argument("--resume", type=Path, default=None)
+    ap.add_argument("--v05-ckpt", type=Path, default=None)
     ap.add_argument("--repo-id", type=str, default="KingNish/Chotu-TTS-v0.6")
     ap.add_argument("--space-dir", type=str, default="")
     ap.add_argument("--space-repo-id", type=str, default="KingNish/Chotu-TTS")
     ap.add_argument("--hours", type=float, default=2.0)
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--crop-frames", type=int, default=64)
+    ap.add_argument("--min-crop-sec", type=float, default=3.0)
+    ap.add_argument("--max-crop-sec", type=float, default=6.0)
     ap.add_argument("--eval-every", type=int, default=1000)
-    ap.add_argument("--ws-weight", type=float, default=3.0)
+    ap.add_argument("--ws-weight", "--wav-spk-weight", dest="ws_weight", type=float, default=3.5)
     ap.add_argument("--alk-weight", type=float, default=0.6)
     ap.add_argument("--pitch-weight", type=float, default=1.0)
     ap.add_argument("--utmos-weight", type=float, default=0.8)
     ap.add_argument("--utmos-floor", type=float, default=4.3)
+    ap.add_argument("--cloner-lr", type=float, default=3.0e-5)
     ap.add_argument("--infonce-temp", type=float, default=0.07)
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--seed", type=int, default=42)
@@ -970,18 +1033,22 @@ def main(argv: Sequence[str] | None = None) -> None:
             ckpt_dir=args.ckpt_dir,
             export_dir=args.export_dir,
             resume_ckpt=args.resume,
+            v05_ckpt=args.v05_ckpt,
             repo_id=args.repo_id,
             space_dir=args.space_dir,
             space_repo_id=args.space_repo_id,
             hours=args.hours,
             batch_size=args.batch_size,
             crop_frames=args.crop_frames,
+            min_crop_sec=args.min_crop_sec,
+            max_crop_sec=args.max_crop_sec,
             eval_every=args.eval_every,
             ws_weight=args.ws_weight,
             alk_weight=args.alk_weight,
             pitch_weight=args.pitch_weight,
             utmos_weight=args.utmos_weight,
             utmos_floor=args.utmos_floor,
+            cloner_lr=args.cloner_lr,
             infonce_temp=args.infonce_temp,
             threads=args.threads,
             seed=args.seed,
