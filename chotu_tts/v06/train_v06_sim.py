@@ -115,7 +115,8 @@ class V06SimTrainConfig:
     eval_every: int = 1000
     ws_weight: float = 3.5
     alk_weight: float = 0.6
-    pitch_weight: float = 1.0
+    f0_weight: float = 2.0
+    disp_weight: float = 0.5
     utmos_weight: float = 0.8
     utmos_floor: float = 4.3
     cloner_lr: float = 3.0e-5
@@ -125,6 +126,26 @@ class V06SimTrainConfig:
     seed: int = 42
     no_upload: bool = False
     smoke_test: bool = False
+
+
+def dec_spk_dispersion_loss(
+    dec_spk: torch.Tensor,
+    spk_ids: torch.Tensor | Sequence[int] | np.ndarray,
+) -> torch.Tensor:
+    """Prevent speaker-embedding collapse via pairwise repulsion + zero-mean penalty."""
+    bsz = dec_spk.shape[0]
+    if bsz < 2:
+        return dec_spk.sum() * 0.0
+    z = F.normalize(dec_spk, p=2, dim=-1)
+    cos_mat = z @ z.T
+    sids = torch.as_tensor(spk_ids, device=dec_spk.device, dtype=torch.long)
+    diff_mask = sids.unsqueeze(1) != sids.unsqueeze(0)
+    if bool(diff_mask.any()):
+        l_unif = F.relu(cos_mat[diff_mask] - 0.15).pow(2).mean()
+    else:
+        l_unif = dec_spk.sum() * 0.0
+    l_mean = 0.2 * dec_spk.mean(dim=0).pow(2).mean()
+    return l_unif + l_mean
 
 
 class GlobeRefsDataset:
@@ -594,6 +615,8 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
     log_nce_cnt = 0
     log_alk_cos_sum = 0.0
     log_alk_cnt = 0
+    log_disp_sum = 0.0
+    log_disp_cnt = 0
     log_mos_sum = 0.0
     log_mos_cnt = 0
 
@@ -768,6 +791,12 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
                     alk_cos = (cloner_out.spk_id * alk_t).sum(dim=-1).mean()
                     g_loss = g_loss + 0.4 * (1.0 - alk_cos)
 
+                if cfg.disp_weight > 0.0:
+                    l_disp = dec_spk_dispersion_loss(dec_spk, batch_spk_ids)
+                    g_loss = g_loss + cfg.disp_weight * l_disp
+                    log_disp_sum += float(l_disp.item())
+                    log_disp_cnt += 1
+
                 # UTMOS guard on even (v04) steps every 4 steps so LibriTTS-R stays >= 4.0 UTMOS
                 if utmos is not None and (step % 4 == 0):
                     bi = int(rng.integers(0, bs_cur))
@@ -859,10 +888,16 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
 
                 g_loss = (
                     cfg.alk_weight * l_alk
-                    + cfg.pitch_weight * l_pitch
+                    + cfg.f0_weight * l_pitch
                     + 0.2 * l_prosody
                     + 1e-3 * l_lat_l2
                 )
+
+                if cfg.disp_weight > 0.0:
+                    l_disp = dec_spk_dispersion_loss(dec_spk, gb["spk_ids"])
+                    g_loss = g_loss + cfg.disp_weight * l_disp
+                    log_disp_sum += float(l_disp.item())
+                    log_disp_cnt += 1
 
                 # 3) WeSpeaker cosine + 0.5 * masked speaker InfoNCE (w = 3.0)
                 if ws_pt is not None:
@@ -904,11 +939,12 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
                 avg_ws = log_ws_cos_sum / log_ws_cnt if log_ws_cnt > 0 else 0.0
                 avg_nce = log_nce_sum / log_nce_cnt if log_nce_cnt > 0 else 0.0
                 avg_alk = log_alk_cos_sum / log_alk_cnt if log_alk_cnt > 0 else 0.0
+                avg_disp = log_disp_sum / log_disp_cnt if log_disp_cnt > 0 else 0.0
                 avg_mos = log_mos_sum / log_mos_cnt if log_mos_cnt > 0 else 0.0
                 print(
                     f"[v0.6 sim step {step:05d} | {elapsed_m:5.1f}m] {sps:.2f} step/s | "
                     f"g={avg_g:.3f} globe_ws_cos={avg_ws:.3f} globe_infonce={avg_nce:.3f} "
-                    f"alk_cos={avg_alk:.3f} utmos={avg_mos:.2f} RSS={get_rss_mb():.1f}MB",
+                    f"alk_cos={avg_alk:.3f} disp={avg_disp:.4f} utmos={avg_mos:.2f} RSS={get_rss_mb():.1f}MB",
                     flush=True,
                 )
                 t_log = now
@@ -920,6 +956,8 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
                 log_nce_cnt = 0
                 log_alk_cos_sum = 0.0
                 log_alk_cnt = 0
+                log_disp_sum = 0.0
+                log_disp_cnt = 0
                 log_mos_sum = 0.0
                 log_mos_cnt = 0
 
@@ -1015,7 +1053,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--eval-every", type=int, default=1000)
     ap.add_argument("--ws-weight", "--wav-spk-weight", dest="ws_weight", type=float, default=3.5)
     ap.add_argument("--alk-weight", type=float, default=0.6)
-    ap.add_argument("--pitch-weight", type=float, default=1.0)
+    ap.add_argument("--f0-weight", "--pitch-weight", dest="f0_weight", type=float, default=2.0)
+    ap.add_argument("--disp-weight", type=float, default=0.5)
     ap.add_argument("--utmos-weight", type=float, default=0.8)
     ap.add_argument("--utmos-floor", type=float, default=4.3)
     ap.add_argument("--cloner-lr", type=float, default=3.0e-5)
@@ -1045,7 +1084,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             eval_every=args.eval_every,
             ws_weight=args.ws_weight,
             alk_weight=args.alk_weight,
-            pitch_weight=args.pitch_weight,
+            f0_weight=args.f0_weight,
+            disp_weight=args.disp_weight,
             utmos_weight=args.utmos_weight,
             utmos_floor=args.utmos_floor,
             cloner_lr=args.cloner_lr,
@@ -1062,4 +1102,10 @@ if __name__ == "__main__":
     main()
 
 
-__all__ = ["V06SimTrainConfig", "GlobeRefsDataset", "train_v06_sim", "main"]
+__all__ = [
+    "V06SimTrainConfig",
+    "GlobeRefsDataset",
+    "dec_spk_dispersion_loss",
+    "train_v06_sim",
+    "main",
+]

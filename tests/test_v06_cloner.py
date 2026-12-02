@@ -857,3 +857,29 @@ def test_redim_cam_cloner_shapes_cmvn_and_onnx(tmp_path: Path) -> None:
         sess_int8.run(None, {"audio": wav_np})
     cpu_ms = (time.perf_counter() - t0) * 1000.0 / n_runs
     assert cpu_ms > 0.0
+
+
+def test_dec_spk_dispersion_loss() -> None:
+    from chotu_tts.v06.train_v06_sim import dec_spk_dispersion_loss
+
+    spk_ids = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+
+    # 1) Collapsed identical dec_spk -> high loss + finite gradients
+    collapsed = torch.ones((4, 192), dtype=torch.float32, requires_grad=True)
+    loss_collapsed = dec_spk_dispersion_loss(collapsed, spk_ids)
+    assert torch.isfinite(loss_collapsed)
+    assert float(loss_collapsed.item()) > 0.8
+    loss_collapsed.backward()
+    assert collapsed.grad is not None
+    assert torch.isfinite(collapsed.grad).all()
+    assert float(collapsed.grad.abs().sum().item()) > 0.0
+
+    # 2) Orthogonal zero-mean dec_spk -> ~0 loss + finite gradients
+    u = torch.eye(2, 192, dtype=torch.float32)
+    orth_zero_mean = torch.stack([u[0], -u[0], u[1], -u[1]], dim=0).clone().requires_grad_(True)
+    loss_orth = dec_spk_dispersion_loss(orth_zero_mean, spk_ids)
+    assert torch.isfinite(loss_orth)
+    assert float(loss_orth.item()) == pytest.approx(0.0, abs=1e-6)
+    loss_orth.backward()
+    assert orth_zero_mean.grad is not None
+    assert torch.isfinite(orth_zero_mean.grad).all()

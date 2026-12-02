@@ -266,17 +266,40 @@ def discover_val_test_shards() -> list[str]:
     return list(GLOBE_VAL_TEST_SHARDS)
 
 
+def discover_train_shards(num_shards: int) -> list[str]:
+    """Return the first `num_shards` `train` parquet shard paths in `MushanW/GLOBE_V2`."""
+    n = max(0, int(num_shards))
+    if n == 0:
+        return []
+    try:
+        from huggingface_hub import HfApi
+
+        files = HfApi().list_repo_files(GLOBE_REPO, repo_type="dataset")
+        shards = sorted(
+            f
+            for f in files
+            if f.startswith("data/train-") and f.endswith(".parquet")
+        )
+        if shards:
+            return shards[:n]
+    except Exception:
+        pass
+    return [f"data/train-{i:05d}.parquet" for i in range(n)]
+
+
 def extract_globe_refs(
     out_dir: Path,
     wespeaker_onnx: Path | None = None,
     min_sec: float = 2.5,
     max_sec: float = 8.0,
     unseen_speakers: int = 30,
+    train_shards: int = 0,
+    max_speakers: int = 4000,
     threads: int = 2,
     seed: int = 42,
     smoke_test: bool = False,
 ) -> dict[str, Any]:
-    """Stream GLOBE_V2 val+test shards and save 1 clean clip per unique speaker."""
+    """Stream GLOBE_V2 val+test (and optional train) shards and save 1 clean clip per unique speaker."""
     import pyarrow.parquet as pq
     from huggingface_hub import hf_hub_download
 
@@ -288,14 +311,19 @@ def extract_globe_refs(
     ws_sess = load_wespeaker_session(ws_path, num_threads=threads)
     alkove_timbre = load_alkove_timbre()
 
-    shards = discover_val_test_shards()
-    max_spks = 10 if smoke_test else 0
+    val_test_shards = discover_val_test_shards()
+    extra_train_shards = discover_train_shards(train_shards) if train_shards > 0 else []
+    shards = [*val_test_shards, *extra_train_shards]
+    n_val_test_shards = len(val_test_shards)
+    max_spks = 10 if smoke_test else max(0, int(max_speakers))
     if smoke_test:
         unseen_speakers = 2
 
     print(
-        f"[globe_refs] Streaming {len(shards)} shards from {GLOBE_REPO}: {shards} | "
-        f"dur={min_sec}..{max_sec}s | unseen={unseen_speakers} | RSS={get_rss_mb():.1f}MB",
+        f"[globe_refs] Streaming {len(shards)} shards ({n_val_test_shards} val/test + "
+        f"{len(extra_train_shards)} train) from {GLOBE_REPO}: {shards} | "
+        f"dur={min_sec}..{max_sec}s | max_speakers={max_spks} | unseen={unseen_speakers} | "
+        f"RSS={get_rss_mb():.1f}MB",
         flush=True,
     )
 
@@ -312,6 +340,7 @@ def extract_globe_refs(
     seen_speakers: set[str] = set()
     accent_counts: collections.Counter[str] = collections.Counter()
 
+    n_val_test_speakers = 0
     with open(ogg_path, "wb") as ogg_f:
         for shard_idx, shard in enumerate(shards, start=1):
             if max_spks > 0 and len(seen_speakers) >= max_spks:
@@ -411,13 +440,17 @@ def extract_globe_refs(
                         )
                 del tbl
             del pf
+            if shard_idx <= n_val_test_shards:
+                n_val_test_speakers = len(speaker_ids)
             trim_memory()
 
     n_spks = len(speaker_ids)
     if n_spks == 0:
-        raise RuntimeError("No valid speakers extracted from GLOBE_V2 val+test shards!")
+        raise RuntimeError("No valid speakers extracted from GLOBE_V2 shards!")
 
-    unseen_idx = select_diverse_unseen_indices(raw_accents, n_unseen=unseen_speakers, seed=seed)
+    # Sample held-out unseen eval speakers ONLY from val+test so globe_unseen[30] stays 100% comparable
+    unseen_pool_accents = raw_accents[:n_val_test_speakers] if n_val_test_speakers > 0 else raw_accents
+    unseen_idx = select_diverse_unseen_indices(unseen_pool_accents, n_unseen=unseen_speakers, seed=seed)
     split = np.zeros(n_spks, dtype=np.int32)
     if unseen_idx:
         split[np.asarray(unseen_idx, dtype=np.int64)] = 2
@@ -434,8 +467,11 @@ def extract_globe_refs(
     meta: dict[str, Any] = {
         "source_repo": GLOBE_REPO,
         "shards": shards,
+        "train_shards": int(train_shards),
+        "max_speakers": int(max_spks),
         "sample_rate": SR_16K,
         "num_speakers": n_spks,
+        "num_val_test_speakers": int(n_val_test_speakers),
         "num_train_speakers": int((split == 0).sum()),
         "num_unseen_speakers": int((split == 2).sum()),
         "num_unique_accents": len(accent_counts),
@@ -460,12 +496,14 @@ def extract_globe_refs(
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="Extract 1-clip-per-speaker GLOBE_V2 val+test reference bank.")
+    ap = argparse.ArgumentParser(description="Extract 1-clip-per-speaker GLOBE_V2 reference bank.")
     ap.add_argument("--out-dir", type=Path, default=Path("data/globe_refs"))
     ap.add_argument("--wespeaker-onnx", type=Path, default=None)
     ap.add_argument("--min-sec", type=float, default=2.5)
     ap.add_argument("--max-sec", type=float, default=8.0)
     ap.add_argument("--unseen-speakers", type=int, default=30)
+    ap.add_argument("--train-shards", type=int, default=0)
+    ap.add_argument("--max-speakers", type=int, default=4000)
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--smoke-test", action="store_true")
@@ -477,6 +515,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         min_sec=args.min_sec,
         max_sec=args.max_sec,
         unseen_speakers=args.unseen_speakers,
+        train_shards=args.train_shards,
+        max_speakers=args.max_speakers,
         threads=args.threads,
         seed=args.seed,
         smoke_test=args.smoke_test,
