@@ -27,6 +27,7 @@ import os
 
 os.environ["OMP_NUM_THREADS"] = "2"
 os.environ["MKL_NUM_THREADS"] = "2"
+os.environ["MKL_DYNAMIC"] = "FALSE"
 os.environ["OPENBLAS_NUM_THREADS"] = "2"
 os.environ["NUMEXPR_NUM_THREADS"] = "2"
 if hasattr(os, "sched_getaffinity"):
@@ -124,6 +125,7 @@ class V06SimTrainConfig:
     style_dropout: float = 0.30
     threads: int = 2
     seed: int = 42
+    use_compile: bool = False
     no_upload: bool = False
     smoke_test: bool = False
 
@@ -583,8 +585,24 @@ def train_v06_sim(cfg: V06SimTrainConfig) -> dict[str, Any]:
         ],
         betas=(0.8, 0.99),
         weight_decay=1e-4,
+        foreach=True,
     )
-    opt_d = torch.optim.AdamW(disc.parameters(), lr=1.2e-4, betas=(0.8, 0.99), weight_decay=1e-4)
+    opt_d = torch.optim.AdamW(
+        disc.parameters(),
+        lr=1.2e-4,
+        betas=(0.8, 0.99),
+        weight_decay=1e-4,
+        foreach=True,
+    )
+
+    if cfg.use_compile and not cfg.smoke_test and hasattr(torch, "compile"):
+        try:
+            voc.forward = torch.compile(voc.forward, dynamic=True)  # type: ignore[method-assign]
+            disc.forward = torch.compile(disc.forward, dynamic=True)  # type: ignore[method-assign]
+            cloner.cloner.forward = torch.compile(cloner.cloner.forward, dynamic=True)  # type: ignore[method-assign]
+            print("[v0.6 sim] Enabled torch.compile(dynamic=True) on cloner/vocoder/disc (CPU Inductor)", flush=True)
+        except Exception as exc:
+            print(f"[v0.6 sim] torch.compile skipped ({exc}); continuing in eager mode.", flush=True)
 
     bs = 2 if cfg.smoke_test else cfg.batch_size
     crop_f = 32 if cfg.smoke_test else cfg.crop_frames
@@ -1061,6 +1079,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--infonce-temp", type=float, default=0.07)
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--compile", action="store_true", help="Enable torch.compile(dynamic=True) on CPU")
     ap.add_argument("--no-upload", action="store_true")
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args(argv)
@@ -1092,6 +1111,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             infonce_temp=args.infonce_temp,
             threads=args.threads,
             seed=args.seed,
+            use_compile=args.compile,
             no_upload=args.no_upload,
             smoke_test=args.smoke_test,
         )
