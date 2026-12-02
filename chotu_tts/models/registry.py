@@ -1,4 +1,4 @@
-"""Model registry and builder for Chotu TTS v0.1 through v0.5.
+"""Model registry and builder for Chotu TTS v0.1 through v0.7.
 
 Zero heavy dependencies at import time (`torch` is imported lazily inside `build_model`).
 """
@@ -132,6 +132,40 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         description="1.12M d_dec=192, film_hidden=64, voc_mid_dim=240, 3-stage replan zero-shot cloning",
         default_voices=(),
     ),
+    "v0.6": ModelSpec(
+        version="v0.6",
+        hf_repo="KingNish/Chotu-TTS-v0.6",
+        sample_rate=24000,
+        voice_dim=2786,
+        dec_kv_shape=(4, 2, 1, 4, 40, 48),
+        ola_tail=212,
+        onnx_files={
+            "fp32": "chotu_tts_v0_6_fp32.onnx",
+            "int8": "chotu_tts_v0_6_int8.onnx",
+        },
+        params=1_071_147,
+        size_mb_int8=1.19,
+        zero_shot=True,
+        description="VoicePack-conditioned streaming TTS (1.07M, 36-MCEP, StyleCrossAttention)",
+        default_voices=(),
+    ),
+    "v0.7": ModelSpec(
+        version="v0.7",
+        hf_repo="KingNish/Chotu-TTS-v0.7",
+        sample_rate=24000,
+        voice_dim=2786,
+        dec_kv_shape=(4, 2, 1, 4, 40, 48),
+        ola_tail=212,
+        onnx_files={
+            "fp32": "chotu_tts_v0_7_fp32.onnx",
+            "int8": "chotu_tts_v0_7_int8.onnx",
+        },
+        params=1_085_111,
+        size_mb_int8=1.22,
+        zero_shot=True,
+        description="1.09M True AdaLN, DirectPitchHead, active StyleCrossAttention, 48-MCEP + AdaIN Vocoder",
+        default_voices=(),
+    ),
 }
 
 
@@ -174,6 +208,14 @@ def build_model(version: str, **kwargs: Any):
         from chotu_tts.models.v05 import ChotuV05Config, ChotuV05Model
 
         return ChotuV05Model(ChotuV05Config(**kwargs))
+    if key == "v0.6":
+        from chotu_tts.models.v06 import ChotuV06Config, ChotuV06Model
+
+        return ChotuV06Model(ChotuV06Config(**kwargs))
+    if key == "v0.7":
+        from chotu_tts.models.v07 import ChotuV07Config, ChotuV07Model
+
+        return ChotuV07Model(ChotuV07Config(**kwargs))
 
     valid = ", ".join(sorted(MODEL_SPECS))
     raise ValueError(f"Unknown Chotu TTS version {version!r}. Expected one of: {valid}")
