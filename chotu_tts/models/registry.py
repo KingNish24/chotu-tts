@@ -1,4 +1,4 @@
-"""Model registry and builder for Chotu TTS v0.1 through v0.7.
+"""Model registry and builder for Chotu TTS v0.1 through v0.8.
 
 Zero heavy dependencies at import time (`torch` is imported lazily inside `build_model`).
 """
@@ -166,6 +166,23 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         description="1.09M True AdaLN, DirectPitchHead, active StyleCrossAttention, 48-MCEP + AdaIN Vocoder",
         default_voices=(),
     ),
+    "v0.8": ModelSpec(
+        version="v0.8",
+        hf_repo="KingNish/Chotu-TTS-v0.8",
+        sample_rate=24000,
+        voice_dim=2786,
+        dec_kv_shape=(4, 2, 1, 4, 40, 48),
+        ola_tail=212,
+        onnx_files={
+            "fp32": "chotu_tts_v0_8_fp32.onnx",
+            "int8": "chotu_tts_v0_8_int8.onnx",
+        },
+        params=1_095_415,
+        size_mb_int8=1.25,
+        zero_shot=True,
+        description="1.10M Multilingual Universal IPA (vocab=256, 32 langs), fixed DirectPitchHeadV08, True AdaLN, 48-MCEP + AdaIN Vocoder",
+        default_voices=(),
+    ),
 }
 
 
@@ -177,7 +194,7 @@ def _normalize_version(version: str) -> str:
 
 
 def get_model_spec(version: str) -> ModelSpec:
-    """Return the `ModelSpec` for a Chotu TTS version (`v0.1`..`v0.5`)."""
+    """Return the `ModelSpec` for a Chotu TTS version (`v0.1`..`v0.8`)."""
     key = _normalize_version(version)
     if key not in MODEL_SPECS:
         valid = ", ".join(sorted(MODEL_SPECS))
@@ -186,7 +203,7 @@ def get_model_spec(version: str) -> ModelSpec:
 
 
 def build_model(version: str, **kwargs: Any):
-    """Instantiate the PyTorch model class for a given Chotu TTS version (`v0.1`..`v0.5`)."""
+    """Instantiate the PyTorch model class for a given Chotu TTS version (`v0.1`..`v0.8`)."""
     key = _normalize_version(version)
     if key == "v0.1":
         from chotu_tts.models.v01 import ChotuV01Config, ChotuV01Model
@@ -216,6 +233,10 @@ def build_model(version: str, **kwargs: Any):
         from chotu_tts.models.v07 import ChotuV07Config, ChotuV07Model
 
         return ChotuV07Model(ChotuV07Config(**kwargs))
+    if key == "v0.8":
+        from chotu_tts.models.v08 import ChotuV08Config, ChotuV08Model
+
+        return ChotuV08Model(ChotuV08Config(**kwargs))
 
     valid = ", ".join(sorted(MODEL_SPECS))
     raise ValueError(f"Unknown Chotu TTS version {version!r}. Expected one of: {valid}")

@@ -1,4 +1,4 @@
-"""Tests for MODEL_SPECS registry and v0.1..v0.5 model construction & forward passes."""
+"""Tests for MODEL_SPECS registry and v0.1..v0.8 model construction & forward passes."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import pytest
 import chotu_tts
 from chotu_tts.models.registry import MODEL_SPECS, ModelSpec, build_model, get_model_spec
 
-ALL_VERSIONS = ("v0.1", "v0.2", "v0.3", "v0.4", "v0.5", "v0.6", "v0.7")
+ALL_VERSIONS = ("v0.1", "v0.2", "v0.3", "v0.4", "v0.5", "v0.6", "v0.7", "v0.8")
 
 
 def test_package_version_and_registry() -> None:
@@ -46,16 +46,18 @@ def test_build_model_and_forward(version: str) -> None:
         elif version == "v0.3":
             spk_id = torch.zeros(B, dtype=torch.long)
             out = model(phoneme_ids, speaker_id=spk_id, gt_durs=gt_durs_1d)
-        elif version in ("v0.6", "v0.7"):
+        elif version in ("v0.6", "v0.7", "v0.8"):
             film_pack = torch.zeros(B, 2786)
             style_tokens = torch.zeros(B, 8, 192)
             prosody_stats = torch.zeros(B, 16)
+            extra = {"lang_id": torch.ones(B, dtype=torch.long)} if version == "v0.8" else {}
             out = model(
                 phoneme_ids,
                 film_pack=film_pack,
                 style_tokens=style_tokens,
                 prosody_stats=prosody_stats,
                 gt_durs=gt_durs_1d,
+                **extra,
             )
         else:
             # v0.4 / v0.5 zero-shot 256-d WeSpeaker voice vector
