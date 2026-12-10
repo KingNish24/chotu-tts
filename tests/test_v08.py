@@ -121,7 +121,13 @@ def test_v08_model_forward_streaming_and_param_count() -> None:
 def test_load_v07_into_v08_and_zero_hz_f0_drift() -> None:
     torch = pytest.importorskip("torch")
     from chotu_tts.models.v07 import ChotuV07Config, ChotuV07Model
-    from chotu_tts.models.v08 import ChotuV08Config, ChotuV08Model, load_v07_into_v08
+    from chotu_tts.models.v08 import (
+        FRONTEND_LF0_MEAN,
+        FRONTEND_LF0_STD,
+        ChotuV08Config,
+        ChotuV08Model,
+        load_v07_into_v08,
+    )
 
     torch.manual_seed(7)
     v07 = ChotuV07Model(ChotuV07Config(use_aligner=False)).eval()
@@ -163,7 +169,7 @@ def test_load_v07_into_v08_and_zero_hz_f0_drift() -> None:
             h, prosody_stats, lf0_mean, lf0_std, lf0_bias=torch.full((2, 1), -0.30)
         )
 
-    expected_lf0 = prosody_stats[:, 0:1] * lf0_std + lf0_mean
+    expected_lf0 = prosody_stats[:, 0:1] * FRONTEND_LF0_STD + FRONTEND_LF0_MEAN
     expected_hz = torch.exp(expected_lf0)
     adv_hz = torch.exp(lf0_adv)
     clean_hz = torch.exp(lf0_clean)
@@ -330,3 +336,441 @@ def test_build_tier2_dry_run_and_export_v08(tmp_path: Path) -> None:
     )
     assert len(wav) > 0
     assert bool(np.all(np.isfinite(wav)))
+
+
+def test_direct_pitch_head_frontend_scale_and_param_groups() -> None:
+    torch = pytest.importorskip("torch")
+    from chotu_tts.core.aligner import MASAligner
+    from chotu_tts.models.v08 import (
+        FRONTEND_LF0_MEAN,
+        FRONTEND_LF0_STD,
+        ChotuV08Config,
+        ChotuV08Model,
+    )
+    from chotu_tts.v07.cloner import EndToEndReDimCAMClonerV07
+    from chotu_tts.v08 import train_v08 as tv08
+
+    # 1) Step-0 DirectPitchHeadV08 F0 accuracy within +-5 Hz across 100..250 Hz
+    #    even when predictor.lf0_mean=5.2737, predictor.lf0_std=0.5348 (v0.4 dataset stats)
+    model = ChotuV08Model(ChotuV08Config(use_aligner=False)).eval()
+    with torch.no_grad():
+        model.predictor.lf0_mean.fill_(5.2737)
+        model.predictor.lf0_std.fill_(0.5348)
+
+    target_hz = torch.tensor([100.0, 125.0, 150.0, 185.0, 220.0, 250.0], dtype=torch.float32)
+    target_lf0 = torch.log(target_hz)
+    # PhysicsFrontEnd86CMVNv07 normalization: (log_f0 - 4.95303) / 0.32925
+    prosody_stats = torch.zeros(len(target_hz), 16, dtype=torch.float32)
+    prosody_stats[:, 0] = (target_lf0 - FRONTEND_LF0_MEAN) / FRONTEND_LF0_STD
+    prosody_stats[:, 1] = 0.5
+    h = torch.randn(len(target_hz), 24, 192)
+
+    with torch.no_grad():
+        pred_lf0, _ = model.predictor.direct_pitch_head(
+            h,
+            prosody_stats=prosody_stats,
+            lf0_mean=model.predictor.lf0_mean,
+            lf0_std=model.predictor.lf0_std,
+        )
+    pred_hz = torch.exp(pred_lf0).mean(dim=-1)
+    max_err_hz = float((pred_hz - target_hz).abs().max().item())
+    assert max_err_hz <= 5.0, f"Step-0 DirectPitchHeadV08 F0 error {max_err_hz:.3f} Hz > 5 Hz"
+
+    # 2) Verify loop_emb and converged modules are NOT in 1.0x new_woken group
+    cloner = EndToEndReDimCAMClonerV07()
+    for p in cloner.parameters():
+        p.requires_grad_(False)
+    for p in model.parameters():
+        p.requires_grad_(True)
+    mas = MASAligner(enc_dim=model.predictor.enc_dim, feat_dim=38)
+    mas.requires_grad_(True)
+
+    groups = tv08.build_v08_param_groups(cloner, model, peak_lr=1.5e-4, backbone_mult=0.25, mas=mas, mas_mult=1.0)
+    by_name = {g["group_name"]: g for g in groups}
+    assert set(by_name) == {"new_woken", "backbone", "mas"}
+    assert by_name["new_woken"]["lr_mult"] == pytest.approx(1.0)
+    assert by_name["backbone"]["lr_mult"] == pytest.approx(0.25)
+    assert by_name["mas"]["lr_mult"] == pytest.approx(1.0)
+
+    new_ids = {id(p) for p in by_name["new_woken"]["params"]}
+    backbone_ids = {id(p) for p in by_name["backbone"]["params"]}
+    mas_ids = {id(p) for p in by_name["mas"]["params"]}
+
+    # predictor.emb.weight, lang_emb.weight, direct_pitch_head -> 1.0x
+    assert id(model.predictor.emb.weight) in new_ids
+    assert id(model.predictor.lang_emb.weight) in new_ids
+    for p in model.predictor.direct_pitch_head.parameters():
+        assert id(p) in new_ids
+    for p in mas.parameters():
+        assert id(p) in mas_ids
+
+    # loop_emb, vocoder, out_head, style_xattn, dur_head -> 0.25x backbone
+    loop_emb_params = [p for n, p in model.predictor.named_parameters() if "loop_emb" in n]
+    assert len(loop_emb_params) > 0
+    for p in loop_emb_params:
+        assert id(p) not in new_ids
+        assert id(p) in backbone_ids
+    for p in model.vocoder.parameters():
+        assert id(p) in backbone_ids
+    for p in model.predictor.out_head.parameters():
+        assert id(p) in backbone_ids
+    for p in model.predictor.style_xattn.parameters():
+        assert id(p) in backbone_ids
+    for p in model.predictor.dur_head.parameters():
+        assert id(p) in backbone_ids
+
+    # Stage 3 MAS uses 0.25x LR
+    groups_s3 = tv08.build_v08_param_groups(cloner, model, peak_lr=1.5e-4, backbone_mult=0.25, mas=mas, mas_mult=0.25)
+    by_name_s3 = {g["group_name"]: g for g in groups_s3}
+    assert by_name_s3["mas"]["lr_mult"] == pytest.approx(0.25)
+    assert tv08.V08TrainConfig().lang_temp_alpha == pytest.approx(0.65)
+
+
+def test_compute_dynamic_lang_probs() -> None:
+    from chotu_tts.v08 import train_v08 as tv08
+
+    langs = ["en", "es", "hi"]
+    base = np.array([0.50, 0.30, 0.20], dtype=np.float64)
+    dur1 = {"en": 0.48, "es": 0.50, "hi": 0.93}
+    probs = tv08.compute_dynamic_lang_probs(langs, base, dur1, en_floor=0.10)
+
+    assert float(probs.sum()) == pytest.approx(1.0, abs=1e-9)
+    # hi (dur1=0.93) should be boosted by (1 + 4*(0.93-0.50)) = 2.72x relative to es (1.0x)
+    assert (probs[2] / base[2]) / (probs[1] / base[1]) == pytest.approx(2.72, rel=1e-6)
+    assert probs[0] >= 0.10
+
+    # Verify en_floor=0.10 holds when en base weight is tiny and other langs have high dur1
+    base_low_en = np.array([0.02, 0.49, 0.49], dtype=np.float64)
+    dur1_high_other = {"en": 0.20, "es": 0.95, "hi": 0.95}
+    probs_floor = tv08.compute_dynamic_lang_probs(langs, base_low_en, dur1_high_other, en_floor=0.10)
+    assert probs_floor[0] == pytest.approx(0.10, abs=1e-9)
+    assert float(probs_floor.sum()) == pytest.approx(1.0, abs=1e-9)
+    assert probs_floor[1] == pytest.approx(0.45, abs=1e-9)
+    assert probs_floor[2] == pytest.approx(0.45, abs=1e-9)
+
+
+def test_mas_stage_eval_and_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    torch = pytest.importorskip("torch")
+    from chotu_tts.core.aligner import MASAligner
+    from chotu_tts.core.dsp import N_MCEP
+    from chotu_tts.models.v08 import ChotuV08Config, ChotuV08Model
+    from chotu_tts.v07.cloner import EndToEndReDimCAMClonerV07
+    from chotu_tts.v08 import train_v08 as tv08
+    from chotu_tts.v08.build_tier2_data import run_dry_run_check
+
+    tier2_dir = tmp_path / "tier2"
+    run_dry_run_check(out_dir=tier2_dir)
+
+    v04_dir = tmp_path / "v04"
+    v04_dir.mkdir(parents=True, exist_ok=True)
+    (v04_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "global_stats": {
+                    "log_f0_mean": 5.0,
+                    "log_f0_std": 0.5,
+                    "mcep_mean": [0.0] * N_MCEP,
+                    "mcep_std": [1.0] * N_MCEP,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ds_en = tv08.Tier2LangDataset(tier2_dir / "es")
+    ds_es = tv08.Tier2LangDataset(tier2_dir / "es")
+    shards = {
+        "en": tv08.LangShardBundle(
+            lang="en",
+            lang_id=0,
+            ds=ds_en,  # type: ignore[arg-type]
+            mcep48_mm=ds_en.mcep48,
+            spk_offset=0,
+            train_spk_to_clips={0: [0, 1]},
+            spk_lf0_means={0: 5.0},
+            alkove_embs=None,
+            has_wespeaker=False,
+        ),
+        "es": tv08.LangShardBundle(
+            lang="es",
+            lang_id=ds_es.lang_id,
+            ds=ds_es,  # type: ignore[arg-type]
+            mcep48_mm=ds_es.mcep48,
+            spk_offset=100_000,
+            train_spk_to_clips={0: [0, 1]},
+            spk_lf0_means={0: 5.0},
+            alkove_embs=None,
+            has_wespeaker=False,
+        ),
+    }
+
+    # 1) evaluate_mas_per_lang restores .train() mode and returns finite metrics
+    cloner = EndToEndReDimCAMClonerV07()
+    model = ChotuV08Model(ChotuV08Config(use_aligner=False))
+    mas = MASAligner(enc_dim=96, feat_dim=N_MCEP + 2, align_dim=64, prior_scaling=1.0)
+    model.train()
+    mas.train()
+    ev_map = tv08.evaluate_mas_per_lang(
+        cloner,
+        model,
+        mas,
+        shards,
+        ["en", "es"],
+        5.0,
+        0.5,
+        np.zeros((N_MCEP,), dtype=np.float32),
+        np.ones((N_MCEP,), dtype=np.float32),
+        max_clips=2,
+    )
+    assert model.training and mas.training
+    assert set(ev_map) == {"en", "es"}
+    for fsum, dur1 in ev_map.values():
+        assert np.isfinite(fsum)
+        assert 0.0 <= dur1 <= 1.0
+
+    # 2) 2-step --stage mas smoke run via train_v08
+    monkeypatch.setattr(
+        tv08,
+        "discover_multilingual_shards",
+        lambda *_args, **_kwargs: (shards, np.zeros((48,), dtype=np.float32), np.ones((48,), dtype=np.float32)),
+    )
+    out_dir = tmp_path / "ckpt_mas"
+    res = tv08.train_v08(
+        tv08.V08TrainConfig(
+            stage="mas",
+            v04_dir=v04_dir,
+            tier2_dir=tier2_dir,
+            out_dir=out_dir,
+            mas_steps=2,
+            mas_prior_weight=2.0,
+            mas_init_log_temp=0.5,
+            batch_size=2,
+            seed=42,
+        )
+    )
+    assert res["mas"]["steps"] == 2
+    assert (out_dir / "v08_mas_latest.pt").is_file()
+    assert (out_dir / "v08_mas_best.pt").is_file()
+    ck = torch.load(out_dir / "v08_mas_latest.pt", map_location="cpu", weights_only=False)
+    assert ck["stage"] == "mas"
+    assert ck["step"] == 2
+
+
+def test_mas_duration_spread_loss() -> None:
+    import math
+
+    torch = pytest.importorskip("torch")
+    from chotu_tts.v08 import train_v08 as tv08
+
+    bsz, n_phon, n_frames = 1, 16, 48
+    p_mask = torch.ones((bsz, n_phon), dtype=torch.float32)
+    f_mask = torch.ones((bsz, n_frames), dtype=torch.float32)
+
+    # Collapsed: 1 phoneme gets 30.0 frames, 15 phonemes get 0.05 frames each
+    collapsed_vals = torch.full((bsz, n_phon, n_frames), math.log(0.05 / n_frames), dtype=torch.float32)
+    collapsed_vals[:, 0, :] = math.log(30.0 / n_frames)
+    log_p_collapsed = collapsed_vals.clone().detach().requires_grad_(True)
+    loss_collapsed = tv08.mas_duration_spread_loss(log_p_collapsed, p_mask, f_mask)
+    assert float(loss_collapsed.item()) > 1.0
+    loss_collapsed.backward()
+    assert log_p_collapsed.grad is not None
+    assert float(log_p_collapsed.grad.abs().sum().item()) > 0.0
+
+    # Balanced: every phoneme gets ~3.0 frames
+    log_p_balanced = torch.full((bsz, n_phon, n_frames), math.log(3.0 / n_frames), dtype=torch.float32)
+    loss_balanced = tv08.mas_duration_spread_loss(log_p_balanced, p_mask, f_mask)
+    assert float(loss_balanced.item()) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_polish_stage_freeze_and_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    torch = pytest.importorskip("torch")
+    from chotu_tts.core.dsp import N_MCEP
+    from chotu_tts.v08 import train_v08 as tv08
+    from chotu_tts.v08.build_tier2_data import run_dry_run_check
+
+    tier2_dir = tmp_path / "tier2"
+    run_dry_run_check(out_dir=tier2_dir)
+
+    v04_dir = tmp_path / "v04"
+    v04_dir.mkdir(parents=True, exist_ok=True)
+    (v04_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "global_stats": {
+                    "log_f0_mean": 5.0,
+                    "log_f0_std": 0.5,
+                    "mcep_mean": [0.0] * N_MCEP,
+                    "mcep_std": [1.0] * N_MCEP,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ds_en = tv08.Tier2LangDataset(tier2_dir / "es")
+    shards = {
+        "en": tv08.LangShardBundle(
+            lang="en",
+            lang_id=0,
+            ds=ds_en,  # type: ignore[arg-type]
+            mcep48_mm=ds_en.mcep48,
+            spk_offset=0,
+            train_spk_to_clips={0: [0, 1]},
+            spk_lf0_means={0: 5.0},
+            alkove_embs=None,
+            has_wespeaker=False,
+        ),
+    }
+
+    monkeypatch.setattr(
+        tv08,
+        "discover_multilingual_shards",
+        lambda *_args, **_kwargs: (shards, np.zeros((48,), dtype=np.float32), np.ones((48,), dtype=np.float32)),
+    )
+    monkeypatch.setattr(tv08, "load_utmos_bf16", lambda: None)
+    monkeypatch.setattr(
+        tv08,
+        "evaluate_v08_v04_unseen",
+        lambda *_args, **_kwargs: {
+            "utmos": 4.1,
+            "ws_cos": 0.85,
+            "alk_cos": 0.80,
+            "mcd": 5.5,
+            "mas_fsum": 0.5,
+            "pct_dur1": 10.0,
+        },
+    )
+
+    captured: dict[str, object] = {}
+    orig_build_pg = tv08.build_v08_param_groups
+
+    def _spy_build_pg(cloner, model, *args, **kwargs):
+        captured["cloner"] = cloner
+        captured["model"] = model
+        captured["mas"] = kwargs.get("mas")
+        groups = orig_build_pg(cloner, model, *args, **kwargs)
+        captured["groups"] = groups
+        return groups
+
+    monkeypatch.setattr(tv08, "build_v08_param_groups", _spy_build_pg)
+
+    out_dir = tmp_path / "ckpt_polish"
+    res = tv08.train_v08(
+        tv08.V08TrainConfig(
+            stage="polish",
+            v04_dir=v04_dir,
+            tier2_dir=tier2_dir,
+            globe_dir=tmp_path / "no_globe",
+            out_dir=out_dir,
+            polish_steps=2,
+            stage3_peak_lr=1e-3,
+            min_lr=1e-6,
+            full_decay=True,
+            batch_size=2,
+            crop_frames=32,
+            seed=42,
+        )
+    )
+
+    cloner = captured["cloner"]
+    model = captured["model"]
+    mas = captured["mas"]
+    assert cloner is not None and model is not None and mas is not None
+
+    # Strictly frozen modules
+    assert all(not p.requires_grad for p in cloner.parameters())
+    assert all(not p.requires_grad for p in mas.parameters())
+    for mod in (
+        model.predictor.emb,
+        model.predictor.lang_emb,
+        model.predictor.encoder,
+        model.predictor.dur_head,
+    ):
+        assert all(not p.requires_grad for p in mod.parameters())
+
+    # Trainable modules
+    for mod in (
+        model.predictor.dec_in,
+        model.predictor.decoder,
+        model.predictor.style_norm,
+        model.predictor.style_xattn,
+        model.predictor.out_head,
+        model.predictor.direct_pitch_head,
+        model.vocoder,
+    ):
+        assert any(p.requires_grad for p in mod.parameters())
+        assert all(p.requires_grad for p in mod.parameters())
+
+    assert res["polish"]["steps"] == 2
+    assert (out_dir / "v08_polish_latest.pt").is_file()
+    assert (out_dir / "v08_polish_best.pt").is_file()
+    assert (out_dir / "v08_joint_latest.pt").is_file()
+    assert (out_dir / "v08_joint_best.pt").is_file()
+    ck = torch.load(out_dir / "v08_polish_latest.pt", map_location="cpu", weights_only=False)
+    assert ck["stage"] == "polish"
+    assert ck["step"] == 2
+
+
+def test_v081_delta_f0_std_loss_and_lang_dropout_default() -> None:
+    torch = pytest.importorskip("torch")
+    from chotu_tts.v08 import train_v08 as tv08
+
+    assert tv08.V08TrainConfig().lang_dropout_p == pytest.approx(0.35)
+
+    # Identical voiced contours -> 0.0 loss (even when unvoiced frames differ wildly)
+    lf0_gt = torch.tensor([[4.8, 4.9, 5.1, 5.0, 4.85, 0.0, 0.0]], dtype=torch.float32)
+    lf0_same = torch.tensor([[4.8, 4.9, 5.1, 5.0, 4.85, 9.9, -9.9]], dtype=torch.float32)
+    vm = torch.tensor([[1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]], dtype=torch.float32)
+    assert float(tv08.delta_f0_and_std_loss(lf0_same, lf0_gt, vm).item()) == pytest.approx(0.0, abs=1e-6)
+
+    # Flat prediction matching only the mean must incur substantial slope + std penalty
+    mean_v = lf0_gt[0, :5].mean()
+    lf0_flat = torch.full_like(lf0_gt, float(mean_v), requires_grad=True)
+    loss_flat = tv08.delta_f0_and_std_loss(lf0_flat, lf0_gt, vm)
+    assert float(loss_flat.item()) > 0.10
+    loss_flat.backward()
+    assert lf0_flat.grad is not None and torch.isfinite(lf0_flat.grad).all()
+    assert float(lf0_flat.grad[0, 5:].abs().sum().item()) == 0.0
+
+
+def test_v081_octave_safe_wk_f0_and_strict_ckpt_compat() -> None:
+    torch = pytest.importorskip("torch")
+    from chotu_tts.v07.cloner import EndToEndReDimCAMClonerV07, PhysicsFrontEnd86CMVNv07
+
+    # 1) persistent=False win_ac must NOT appear in state_dict, so old checkpoints load with strict=True
+    cloner = EndToEndReDimCAMClonerV07().eval()
+    sd = cloner.state_dict()
+    assert "frontend.win_ac" not in sd
+    assert hasattr(cloner.frontend, "win_ac")
+    cloner_reloaded = EndToEndReDimCAMClonerV07().eval()
+    cloner_reloaded.load_state_dict(sd, strict=True)
+
+    # 2) Octave-safe F0 accuracy on synthetic 110 Hz male (strong 2nd harmonic) & 220 Hz female
+    fe = PhysicsFrontEnd86CMVNv07().eval()
+    sr = 16000
+    t = np.arange(sr, dtype=np.float32) / float(sr)
+    male_110 = (
+        0.25 * np.sin(2.0 * np.pi * 110.0 * t)
+        + 1.00 * np.sin(2.0 * np.pi * 220.0 * t)
+        + 0.60 * np.sin(2.0 * np.pi * 330.0 * t)
+        + 0.40 * np.sin(2.0 * np.pi * 440.0 * t)
+    ).astype(np.float32)
+    female_220 = (
+        0.80 * np.sin(2.0 * np.pi * 220.0 * t)
+        + 0.70 * np.sin(2.0 * np.pi * 440.0 * t)
+        + 0.40 * np.sin(2.0 * np.pi * 660.0 * t)
+    ).astype(np.float32)
+
+    with torch.no_grad():
+        _, rp_m = fe(torch.from_numpy(male_110)[None, :])
+        _, rp_f = fe(torch.from_numpy(female_220)[None, :])
+
+    f0_m_hz = float(torch.exp(rp_m[0, 0] * 0.32925 + 4.95303).item())
+    f0_f_hz = float(torch.exp(rp_f[0, 0] * 0.32925 + 4.95303).item())
+    assert abs(f0_m_hz - 110.0) <= 5.0, f"110 Hz baritone F0 off: {f0_m_hz:.2f} Hz"
+    assert abs(f0_f_hz - 220.0) <= 5.0, f"220 Hz female F0 off: {f0_f_hz:.2f} Hz"
+

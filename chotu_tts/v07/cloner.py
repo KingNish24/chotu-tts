@@ -56,6 +56,28 @@ class PhysicsFrontEnd86CMVNv07(PhysicsFrontEnd86CMVN):
         )
         self.wk_f0_temp = float(wk_f0_temp)
 
+        # Exact Hann-window autocorrelation at the WK-F0 lag grid (clamped >= 0.25) with a
+        # Praat-style octave cost (1 + 0.12 * log2(lag / lag_min)) to remove the window-taper
+        # bias that causes octave-up errors on deep male voices without pulling female voices
+        # down to subharmonics (2*T0). persistent=False keeps strict=True checkpoint loading
+        # backward compatible while ONNX export still bakes win_ac as a constant initializer.
+        win = torch.hann_window(self.n_fft, periodic=False, dtype=torch.float64)
+        win_energy = float((win * win).sum().item())
+        lags = float(self.sample_rate) / torch.exp(self.log_f0_grid.view(-1).to(torch.float64))
+        win_ac_vals = [
+            max(
+                float((win[: self.n_fft - lag_i] * win[lag_i:]).sum().item()) / win_energy
+                if lag_i < self.n_fft
+                else 0.0,
+                0.25,
+            )
+            for lag_i in (int(round(lag_f)) for lag_f in lags.tolist())
+        ]
+        log2_lag_ratio = torch.log2(lags / lags.min()).to(torch.float32)
+        octave_cost = 1.0 + 0.12 * log2_lag_ratio
+        win_ac = (torch.tensor(win_ac_vals, dtype=torch.float32) * octave_cost).view(1, 1, self.n_f0_bins)
+        self.register_buffer("win_ac", win_ac, persistent=False)
+
     def forward(self, audio: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         # audio: [B, samples] float32 at 16 kHz (0 rfft, fixed DFT Conv1d)
         x = audio.unsqueeze(1)  # [B, 1, N]
@@ -80,9 +102,9 @@ class PhysicsFrontEnd86CMVNv07(PhysicsFrontEnd86CMVN):
         rms_std = torch.sqrt(((log_rms - rms_mean) ** 2).mean(dim=-1, keepdim=True) + 1e-6)
         rms_feat = (log_rms - rms_mean) / rms_std
 
-        # 3) Wiener-Khinchin autocorrelation -> sharp WK-F0 proxy + Voicing proxy
+        # 3) Wiener-Khinchin autocorrelation -> octave-safe sharp WK-F0 proxy + Voicing proxy
         ac_lags = torch.matmul(power.transpose(1, 2), self.ac_basis)
-        norm_ac = ac_lags / torch.clamp(tot_power.transpose(1, 2), min=1e-6)
+        norm_ac = (ac_lags / torch.clamp(tot_power.transpose(1, 2), min=1e-6)) / self.win_ac
         peak_ac = norm_ac.max(dim=-1).values.unsqueeze(1)
         ac_prob = F.softmax(norm_ac * self.wk_f0_temp, dim=-1)
         log_f0 = (ac_prob * self.log_f0_grid).sum(dim=-1).unsqueeze(1)

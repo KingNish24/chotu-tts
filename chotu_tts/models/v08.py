@@ -9,7 +9,7 @@ Upgrades v0.7 while preserving 100% binary compatibility with the 8.9 KiB `.chot
      zero-shot IPA transfer (`lang_id=0`) and language-dropout regularization.
   3. Fixed `DirectPitchHeadV08`:
      - `f0_net` takes ONLY decoder hidden state `h [B, T, 192]` (no `p_exp`), with zero-init final layer.
-     - `log_f0 = (f0_m * lf0_std + lf0_mean) + clamp(0.5 * |f0_s| * lf0_std, 0.06, 0.22) * tanh(z_f0)`
+     - `log_f0 = (f0_m * FRONTEND_LF0_STD + FRONTEND_LF0_MEAN) + clamp(1.5 * |f0_s| * FRONTEND_LF0_STD, 0.10, 0.40) * tanh(z_f0)`
        with no double-added `lf0_bias` and optional `center_z` full-utterance zero-mean centering.
   4. Streaming ONNX wrapper (`ChotuV08StreamingWrapper`): exact 15 inputs (`V07_STREAMING_INPUT_NAMES`
      + `("lang_id",)` where `lang_id` is `[1]` int64) and identical 10 streaming outputs.
@@ -39,6 +39,10 @@ from chotu_tts.v08.vocab_ipa import NUM_LANGS_V08, PAD_ID_V08, VOCAB_SIZE_V08
 V08_STREAMING_INPUT_NAMES: tuple[str, ...] = V07_STREAMING_INPUT_NAMES + ("lang_id",)
 V08_STREAMING_OUTPUT_NAMES: tuple[str, ...] = V07_STREAMING_OUTPUT_NAMES
 
+# PhysicsFrontEnd86CMVNv07 log-F0 normalization constants (see chotu_tts/v07/cloner.py:91)
+FRONTEND_LF0_MEAN: float = 4.95303
+FRONTEND_LF0_STD: float = 0.32925
+
 
 @dataclass
 class ChotuV08Config(ChotuV07Config):
@@ -59,7 +63,7 @@ class DirectPitchHeadV08(nn.Module):
     Fixes v0.7 downward F0 drift:
       1. `f0_net` consumes ONLY decoder hidden state `h [B, T, dec_dim]` (no `p_exp` leakage),
          with zero-initialized final linear layer so step-0 `log_f0 == spk_lf0_mean`.
-      2. Bounded `tanh` intonation residual scaled by `clamp(0.5 * |f0_s| * lf0_std, 0.06, 0.22)`
+      2. Bounded `tanh` intonation residual scaled by `clamp(1.5 * |f0_s| * FRONTEND_LF0_STD, 0.10, 0.40)`
          with optional `center_z=True` for full-utterance zero-mean centering.
       3. Ignores additive `lf0_bias` to prevent double-shifting the speaker F0 anchor.
     """
@@ -91,7 +95,7 @@ class DirectPitchHeadV08(nn.Module):
         center_z: bool = False,
         return_z: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        del lf0_bias  # intentionally unused to prevent double-shift on speaker F0 anchor
+        del lf0_mean, lf0_std, lf0_bias  # prosody_stats is normalized by PhysicsFrontEnd86CMVNv07; no double-shift
         bsz = h.shape[0]
         if prosody_stats is None:
             f0_m = h.new_zeros((bsz, 1))
@@ -100,8 +104,8 @@ class DirectPitchHeadV08(nn.Module):
             f0_m = prosody_stats[:, 0:1]
             f0_s = prosody_stats[:, 1:2]
 
-        spk_lf0_mean = f0_m * lf0_std + lf0_mean
-        spk_lf0_std = torch.clamp(torch.abs(f0_s) * lf0_std * 0.5, min=0.06, max=0.22)
+        spk_lf0_mean = f0_m * FRONTEND_LF0_STD + FRONTEND_LF0_MEAN
+        spk_lf0_std = torch.clamp(torch.abs(f0_s) * FRONTEND_LF0_STD * 1.5, min=0.10, max=0.40)
 
         z_f0 = self.predict_z_f0(h)
         if center_z:
@@ -543,6 +547,8 @@ def load_v07_into_v08(model_v08: ChotuV08Model, v07_state: dict[str, Any]) -> di
 
 
 __all__ = [
+    "FRONTEND_LF0_MEAN",
+    "FRONTEND_LF0_STD",
     "V08_STREAMING_INPUT_NAMES",
     "V08_STREAMING_OUTPUT_NAMES",
     "ChotuV08Config",

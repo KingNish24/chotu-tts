@@ -4,9 +4,9 @@
   - Stage 1 (Multilingual IPA + `lang_emb` + `DirectPitchHeadV08` Align; Cloner frozen):
       Warmstarts from v0.7 via `load_v07_into_v08` + `cloner.load_state_dict(..., strict=True)`.
       Trains TTS on paired multilingual batches across `en` (`v04_data` + `v07_mcep48`) + all
-      completed `--tier2-dir/<lang>/DONE` shards with temperature-balanced sampling (`p_l ∝ N_l^0.5`)
-      and `lang_dropout_p=0.15`. Active `z_f0` zero-mean penalty (`w=0.5`), weighted 48-MCEP L1,
-      Multi-Res STFT, 5-BAP L1, Frame F0 L1 (`w=2.0`), and Diff-UTMOS (`w=0.8`). Peak LR `3e-4`.
+      completed `--tier2-dir/<lang>/DONE` shards with temperature-balanced sampling (`p_l ∝ N_l^0.65`)
+      and `lang_dropout_p=0.35`. Active `z_f0` zero-mean penalty (`w=0.5`), weighted 48-MCEP L1,
+      Multi-Res STFT, 5-BAP L1, Frame F0 L1 (`w=2.0`), MAS forward-sum (`w=0.5`), and Diff-UTMOS (`w=0.8`). Peak LR `1.5e-4`.
   - Stage 2 (10K-Speaker Cloner + `StyleExtractor` Pre-Align; TTS frozen):
       Trains `ReDimCAMClonerV07` on `v04 + tier2 + globe_refs_10k` with Alkove/WeSpeaker cosine,
       64-Neg MoCo Queue InfoNCE (`tau=0.07`, `w=1.0`), `dec_spk_dispersion_loss (w=0.5)`,
@@ -59,6 +59,7 @@ from chotu_tts.core.aligner import MASAligner
 from chotu_tts.core.dsp import compute_mcd_and_sc
 from chotu_tts.core.wespeaker import WESPEAKER_FILE, WeSpeakerResNet34PT
 from chotu_tts.models.v08 import (
+    FRONTEND_LF0_STD,
     ChotuV08Config,
     ChotuV08Model,
     ChotuV08Predictor,
@@ -96,7 +97,6 @@ from chotu_tts.v06.train_v06_sim import (
 from chotu_tts.v07.cloner import EndToEndReDimCAMClonerV07
 from chotu_tts.v07.train_v07 import (
     MoCoQueueInfoNCE,
-    _apply_wsd_to_optimizer,
     _sample_globe_balanced_batch,
     augment_ref_audio_v07,
     build_crop_tensors_v07,
@@ -111,12 +111,9 @@ from chotu_tts.v08.vocab_ipa import PAD_ID_V08, UNIVERSAL_LANG_ID, get_lang_id
 
 NEW_MODULE_PATTERNS_V08: tuple[str, ...] = (
     "lang_emb",
-    "emb",
+    "predictor.emb.",
     "direct_pitch_head",
     "style_extractor",
-    "style_xattn",
-    "out_head",
-    "vocoder",
     "prosody_head",
 )
 
@@ -136,16 +133,26 @@ class V08TrainConfig:
     stage1_hours: float = 4.0
     stage2_hours: float = 2.0
     stage3_hours: float = 6.0
+    mas_hours: float = 1.0
+    polish_hours: float = 20.0
     stage1_steps: int = 0
     stage2_steps: int = 0
     stage3_steps: int = 0
+    mas_steps: int = 0
+    polish_steps: int = 0
+    polish_globe_every: int = 0
+    mas_prior_weight: float = 2.0
+    mas_init_log_temp: float = 0.5
+    stage3_peak_lr: float = 1.5e-4
+    min_lr: float = 1e-5
+    full_decay: bool = False
     batch_size: int = 4
     crop_frames: int = 64
     min_crop_sec: float = 2.0
     max_crop_sec: float = 6.0
     eval_every: int = 1000
-    lang_temp_alpha: float = 0.5
-    lang_dropout_p: float = 0.15
+    lang_temp_alpha: float = 0.65
+    lang_dropout_p: float = 0.35
     style_dropout_p: float = 0.15
     ref_aug_prob: float = 0.30
     moco_queue_size: int = 64
@@ -179,11 +186,42 @@ def compute_lang_sampling_probs(
     return langs, probs
 
 
+def compute_dynamic_lang_probs(
+    lang_names: list[str],
+    base_probs: np.ndarray,
+    dur1_by_lang: Mapping[str, float],
+    en_floor: float = 0.10,
+) -> np.ndarray:
+    """Reweight language sampling probabilities upward for languages with high `dur1%`."""
+    n = len(lang_names)
+    if n == 0:
+        return np.zeros((0,), dtype=np.float64)
+    base = np.asarray(base_probs, dtype=np.float64)
+    w = np.empty((n,), dtype=np.float64)
+    for i, lg in enumerate(lang_names):
+        d1 = float(dur1_by_lang.get(lg, 0.50))
+        w[i] = base[i] * (1.0 + 4.0 * max(0.0, d1 - 0.50))
+    w_sum = float(w.sum())
+    w = w / w_sum if w_sum > 0.0 else np.full((n,), 1.0 / n, dtype=np.float64)
+    if "en" in lang_names and n > 1:
+        en_idx = lang_names.index("en")
+        if w[en_idx] < en_floor:
+            other_mask = np.ones((n,), dtype=bool)
+            other_mask[en_idx] = False
+            other_sum = float(w[other_mask].sum())
+            w[en_idx] = float(en_floor)
+            if other_sum > 0.0:
+                w[other_mask] = w[other_mask] * ((1.0 - float(en_floor)) / other_sum)
+            else:
+                w[other_mask] = (1.0 - float(en_floor)) / float(n - 1)
+    return w
+
+
 def sample_lang_id_with_dropout(
     lang_id: int,
     bsz: int,
     rng: np.random.Generator,
-    lang_dropout_p: float = 0.15,
+    lang_dropout_p: float = 0.35,
 ) -> torch.Tensor:
     """Create `[B]` int64 `lang_id` tensor with `lang_dropout_p` chance of dropping to `0` (universal)."""
     lids = np.full((bsz,), int(lang_id), dtype=np.int64)
@@ -225,13 +263,52 @@ def z_f0_zero_mean_loss(z_f0: torch.Tensor, voi_w: torch.Tensor) -> torch.Tensor
     return (mean_z * mean_z).mean()
 
 
+def delta_f0_and_std_loss(
+    lf0_p: torch.Tensor,
+    lf0_gt: torch.Tensor,
+    vm: torch.Tensor,
+) -> torch.Tensor:
+    """First-derivative pitch-slope L1 + per-clip voiced F0 std L1 for lively prosody."""
+    w = vm.detach()
+    if lf0_p.shape[1] >= 2:
+        vm_pair = w[:, 1:] * w[:, :-1]
+        df0_p = lf0_p[:, 1:] - lf0_p[:, :-1]
+        df0_gt = lf0_gt[:, 1:] - lf0_gt[:, :-1]
+        l_df0 = (torch.abs(df0_p - df0_gt) * vm_pair).sum() / vm_pair.sum().clamp(min=1.0)
+    else:
+        l_df0 = lf0_p.new_zeros(())
+
+    w_sum = w.sum(dim=1, keepdim=True).clamp(min=1.0)
+    mean_p = (lf0_p * w).sum(dim=1, keepdim=True) / w_sum
+    mean_gt = (lf0_gt * w).sum(dim=1, keepdim=True) / w_sum
+    var_p = (((lf0_p - mean_p) ** 2) * w).sum(dim=1) / w_sum.squeeze(1)
+    var_gt = (((lf0_gt - mean_gt) ** 2) * w).sum(dim=1) / w_sum.squeeze(1)
+    pred_std = torch.sqrt(var_p + 1e-6)
+    gt_std = torch.sqrt(var_gt + 1e-6)
+    l_f0_std = F.l1_loss(pred_std, gt_std)
+    return 0.8 * l_df0 + 0.5 * l_f0_std
+
+
+def mas_duration_spread_loss(
+    log_p: torch.Tensor,
+    p_mask: torch.Tensor,
+    f_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Penalize collapsed (<1.4 frames) or overly long (>8.0 frames) expected phoneme durations from `log_p`."""
+    exp_dur = (torch.exp(log_p) * f_mask.unsqueeze(1)).sum(dim=-1)
+    per_tok = F.relu(1.4 - exp_dur) + 0.15 * F.relu(exp_dur - 8.0)
+    return (per_tok * p_mask).sum() / p_mask.sum().clamp(min=1.0)
+
+
 def build_v08_param_groups(
     cloner: EndToEndReDimCAMClonerV07,
     model: ChotuV08Model,
     peak_lr: float,
     backbone_mult: float = 0.25,
+    mas: MASAligner | None = None,
+    mas_mult: float = 1.0,
 ) -> list[dict[str, Any]]:
-    """Build 2 differential LR groups: new/woken modules (`1.0x`) vs pretrained backbone (`0.25x`)."""
+    """Build differential LR groups: new/woken modules (`1.0x`), pretrained backbone (`0.25x`), and optional MAS."""
     new_params: list[nn.Parameter] = []
     backbone_params: list[nn.Parameter] = []
 
@@ -262,7 +339,54 @@ def build_v08_param_groups(
                 "group_name": "backbone",
             }
         )
+    if mas is not None:
+        mas_params = [p for p in mas.parameters() if p.requires_grad]
+        if mas_params:
+            groups.append(
+                {
+                    "params": mas_params,
+                    "lr": peak_lr * mas_mult,
+                    "lr_mult": mas_mult,
+                    "group_name": "mas",
+                }
+            )
     return groups
+
+
+def _apply_wsd_to_optimizer_v08(
+    opt: torch.optim.Optimizer,
+    step: int,
+    peak_lr: float,
+    total_steps: int | None,
+    time_progress: float | None,
+    warmup_steps: int = 500,
+    min_lr: float = 1e-5,
+    full_decay: bool = False,
+) -> float:
+    if full_decay:
+        if step <= warmup_steps and warmup_steps > 0:
+            base_now = min_lr + (peak_lr - min_lr) * (float(step) / float(warmup_steps))
+        else:
+            if time_progress is not None:
+                prog = max(0.0, min(1.0, float(time_progress)))
+            elif total_steps is not None and total_steps > warmup_steps:
+                prog = max(0.0, min(1.0, float(step - warmup_steps) / float(total_steps - warmup_steps)))
+            else:
+                prog = 0.0
+            base_now = min_lr + 0.5 * (peak_lr - min_lr) * (1.0 + math.cos(math.pi * prog))
+    else:
+        base_now = compute_wsd_lr(
+            step=step,
+            base_lr=peak_lr,
+            min_lr=min_lr,
+            warmup_steps=warmup_steps,
+            total_steps=total_steps,
+            time_progress=time_progress,
+        )
+    for pg in opt.param_groups:
+        mult = float(pg.get("lr_mult", 1.0))
+        pg["lr"] = max(min_lr * mult, base_now * mult)
+    return base_now
 
 
 # ---------------------------------------------------------------------------
@@ -524,18 +648,28 @@ def evaluate_v08_v04_unseen(
     ws_pt: WeSpeakerResNet34PT | None,
     utmos: nn.Module | None,
     max_clips: int = 8,
+    mas: MASAligner | None = None,
+    lf0_mean: float = 0.0,
+    lf0_std: float = 1.0,
+    mcep36_mean: np.ndarray | None = None,
+    mcep36_std: np.ndarray | None = None,
 ) -> dict[str, float]:
     cloner.eval()
     model.eval()
+    if mas is not None:
+        mas.eval()
     ds = en_bundle.ds
     alkove_embs = en_bundle.alkove_embs
     utmos_l: list[float] = []
     ws_l: list[float] = []
     alk_l: list[float] = []
     mcd_l: list[float] = []
+    mas_fsum_l: list[float] = []
+    pct_dur1_l: list[float] = []
+    ev_rng = np.random.default_rng(0)
 
     eval_list = ds.unseen_eval_idx[:max_clips] if max_clips > 0 else ds.unseen_eval_idx
-    for ci in eval_list:
+    for idx_i, ci in enumerate(eval_list):
         ci_i = int(ci)
         c = ds.get_clip(ci_i)
         sid = c["speaker_id"]
@@ -549,6 +683,25 @@ def evaluate_v08_v04_unseen(
         cloner_out = cloner(ref_16k)
         if alkove_embs is not None:
             alk_l.append(float(np.dot(cloner_out.spk_id[0].cpu().numpy(), alkove_embs[ref_ci])))
+
+        if mas is not None and mcep36_mean is not None and mcep36_std is not None and idx_i < 4:
+            fb_ev = prepare_full_batch(
+                ds, [ci_i], PAD_ID_V08, lf0_mean, lf0_std, mcep36_mean, mcep36_std, ev_rng, noise_std=0.0  # type: ignore[arg-type]
+            )
+            enc_spk_ev, _, _, _, _, dur_bias_ev = model.predictor.unpack_conditioning(
+                cloner_out.film_pack, prosody_stats=cloner_out.prosody_stats
+            )
+            lid_ev = torch.full((1,), int(en_bundle.lang_id), dtype=torch.long)
+            enc_ev, _ = model.predictor.encode_phonemes(
+                fb_ev["ids"], enc_spk_ev, lang_id=lid_ev, p_mask=fb_ev["p_mask"], dur_bias=dur_bias_ev
+            )
+            lp_ev = mas.log_prob_matrix(
+                enc_ev, fb_ev["ac_feats"], p_lens=fb_ev["p_lens"], f_lens=fb_ev["f_lens"], prior_weight=1.0
+            )
+            mas_fsum_l.append(float(mas.forward_sum_loss(lp_ev, fb_ev["p_lens"], fb_ev["f_lens"]).item()))
+            d_ev = mas.viterbi_mas(lp_ev, fb_ev["p_lens"], fb_ev["f_lens"])[0]
+            if len(d_ev) > 0:
+                pct_dur1_l.append(float(np.mean(d_ev <= 1) * 100.0))
 
         ids_t = torch.from_numpy(c["ids"]).long().unsqueeze(0)
         _durs, lf0, voi, mcep, bap, lat, voc_film = model.predictor.infer_single(
@@ -581,7 +734,66 @@ def evaluate_v08_v04_unseen(
         "ws_cos": round(float(np.mean(ws_l)) if ws_l else 0.0, 4),
         "alk_cos": round(float(np.mean(alk_l)) if alk_l else 0.0, 4),
         "mcd": round(float(np.mean(mcd_l)) if mcd_l else 0.0, 3),
+        "mas_fsum": round(float(np.mean(mas_fsum_l)) if mas_fsum_l else 0.0, 4),
+        "pct_dur1": round(float(np.mean(pct_dur1_l)) if pct_dur1_l else 0.0, 1),
     }
+
+
+@torch.no_grad()
+def evaluate_mas_per_lang(
+    cloner: EndToEndReDimCAMClonerV07,
+    model: ChotuV08Model,
+    mas: MASAligner,
+    shards: Mapping[str, LangShardBundle],
+    lang_names: Sequence[str],
+    lf0_mean: float,
+    lf0_std: float,
+    mcep36_mean: np.ndarray,
+    mcep36_std: np.ndarray,
+    max_clips: int = 4,
+) -> dict[str, tuple[float, float]]:
+    """Fast batched per-language MAS evaluation returning `{lang: (mean_fsum, mean_dur1_frac)}`."""
+    del cloner  # uses zero enc_spk for fast language-level alignment eval
+    was_model_training = model.training
+    was_mas_training = mas.training
+    model.eval()
+    mas.eval()
+    ev_rng = np.random.default_rng(0)
+    out: dict[str, tuple[float, float]] = {}
+    try:
+        for lg in lang_names:
+            bundle = shards[lg]
+            ds = bundle.ds
+            idx = getattr(ds, "val_idx", None)
+            if idx is None or len(idx) == 0:
+                idx = getattr(ds, "unseen_eval_idx", None)
+            if idx is None or len(idx) == 0:
+                idx = ds.train_idx
+            cids = np.asarray(idx[:max_clips], dtype=np.int64)
+            if len(cids) == 0:
+                out[lg] = (0.0, 0.0)
+                continue
+            fb = prepare_full_batch(
+                ds, cids, PAD_ID_V08, lf0_mean, lf0_std, mcep36_mean, mcep36_std, ev_rng, noise_std=0.0  # type: ignore[arg-type]
+            )
+            bs_ev = len(cids)
+            enc_spk = torch.zeros((bs_ev, model.predictor.enc_dim), dtype=torch.float32)
+            lid_t = torch.full((bs_ev,), int(bundle.lang_id), dtype=torch.long)
+            enc, _ = model.predictor.encode_phonemes(
+                fb["ids"], enc_spk, lang_id=lid_t, p_mask=fb["p_mask"]
+            )
+            lp = mas.log_prob_matrix(
+                enc, fb["ac_feats"], p_lens=fb["p_lens"], f_lens=fb["f_lens"], prior_weight=1.0
+            )
+            fsum = float(mas.forward_sum_loss(lp, fb["p_lens"], fb["f_lens"]).item())
+            durs_list = mas.viterbi_mas(lp, fb["p_lens"], fb["f_lens"])
+            dur1_fracs = [float(np.mean(d <= 1)) for d in durs_list if len(d) > 0]
+            mean_dur1 = float(np.mean(dur1_fracs)) if dur1_fracs else 0.0
+            out[lg] = (fsum, mean_dur1)
+    finally:
+        model.train(was_model_training)
+        mas.train(was_mas_training)
+    return out
 
 
 @torch.no_grad()
@@ -702,7 +914,8 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
     all_en_spk_to_clips = _build_speaker_clip_index(en_bundle.ds, np.arange(len(en_bundle.ds.speaker_id)))  # type: ignore[arg-type]
 
     lang_clip_counts = {k: len(b.ds.train_idx) for k, b in shards.items()}
-    lang_names, lang_probs = compute_lang_sampling_probs(lang_clip_counts, alpha=cfg.lang_temp_alpha)
+    lang_names, base_lang_probs = compute_lang_sampling_probs(lang_clip_counts, alpha=cfg.lang_temp_alpha)
+    lang_probs = base_lang_probs.copy()
     ws_lang_counts = {k: len(b.ds.train_idx) for k, b in shards.items() if b.has_wespeaker}
     ws_lang_names, ws_lang_probs = compute_lang_sampling_probs(ws_lang_counts, alpha=cfg.lang_temp_alpha)
 
@@ -755,10 +968,6 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
         model.predictor.mcep_std.copy_(torch.from_numpy(mcep48_std))
     _enforce_v08_zero_invariants(model)
 
-    for p in mas.parameters():
-        p.requires_grad_(False)
-    mas.eval()
-
     criterion = OvernightLoss(sr=FS)
     results: dict[str, Any] = {}
 
@@ -767,22 +976,110 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
             if stop_requested:
                 break
 
-            stage_idx = int(stg)
-            best_ckpt = cfg.out_dir / f"v08_stage{stage_idx}_best.pt"
-            latest_ckpt = cfg.out_dir / f"v08_stage{stage_idx}_latest.pt"
+            is_mas_stage = stg == "mas"
+            is_polish_stage = stg == "polish"
+            stage_idx = 0 if (is_mas_stage or is_polish_stage) else int(stg)
+            stage_label = "mas" if is_mas_stage else ("polish" if is_polish_stage else f"stage{stage_idx}")
+            short_tag = "mas" if is_mas_stage else ("polish" if is_polish_stage else f"s{stage_idx}")
+            best_ckpt = cfg.out_dir / f"v08_{stage_label}_best.pt"
+            latest_ckpt = cfg.out_dir / f"v08_{stage_label}_latest.pt"
             joint_best_ckpt = cfg.out_dir / "v08_joint_best.pt"
             joint_latest_ckpt = cfg.out_dir / "v08_joint_latest.pt"
 
-            if stage_idx == 1:
+            if is_mas_stage:
+                hours = cfg.mas_hours
+                fixed_steps = cfg.mas_steps
+                peak_lr = 3.0e-4
+                mas_mult = 1.0
+                for p in cloner.parameters():
+                    p.requires_grad_(False)
+                for p in disc.parameters():
+                    p.requires_grad_(False)
+                for p in model.parameters():
+                    p.requires_grad_(False)
+                for p in mas.parameters():
+                    p.requires_grad_(True)
+                for mod in (
+                    model.predictor.emb,
+                    model.predictor.lang_emb,
+                    model.predictor.encoder,
+                    model.predictor.dur_head,
+                ):
+                    for p in mod.parameters():
+                        p.requires_grad_(True)
+                with torch.no_grad():
+                    mas.log_temp.fill_(cfg.mas_init_log_temp)
+                cloner.eval()
+                disc.eval()
+                model.vocoder.eval()
+                model.predictor.train()
+                mas.train()
+                globe_ds = None
+                globe_probs = None
+                ws_pt = None
+                utmos = None
+            elif is_polish_stage:
+                hours = cfg.polish_hours
+                fixed_steps = cfg.polish_steps
+                peak_lr = float(cfg.stage3_peak_lr)
+                mas_mult = 0.0
+                for p in cloner.parameters():
+                    p.requires_grad_(False)
+                for p in mas.parameters():
+                    p.requires_grad_(False)
+                for p in model.predictor.parameters():
+                    p.requires_grad_(False)
+                polish_pred_mods: list[nn.Module] = [
+                    model.predictor.dec_in,
+                    model.predictor.decoder,
+                    model.predictor.style_norm,
+                    model.predictor.style_xattn,
+                    model.predictor.out_head,
+                ]
+                if model.predictor.direct_pitch_head is not None:
+                    polish_pred_mods.append(model.predictor.direct_pitch_head)
+                for mod in polish_pred_mods:
+                    for p in mod.parameters():
+                        p.requires_grad_(True)
+                for p in model.vocoder.parameters():
+                    p.requires_grad_(True)
+                for p in disc.parameters():
+                    p.requires_grad_(True)
+                cloner.eval()
+                mas.eval()
+                model.train()
+                for mod in (
+                    model.predictor.emb,
+                    model.predictor.lang_emb,
+                    model.predictor.encoder,
+                    model.predictor.dur_head,
+                ):
+                    mod.eval()
+                disc.train()
+                globe_ds = GlobeRefsDataset(cfg.globe_dir) if cfg.globe_dir.is_dir() else None
+                globe_probs = (
+                    compute_f0_bucket_probs(globe_ds.lf0_means, globe_ds.train_idx)
+                    if globe_ds is not None and len(globe_ds.train_idx) > 0
+                    else None
+                )
+                ws_onnx = cfg.v04_dir / WESPEAKER_FILE
+                if not ws_onnx.is_file():
+                    ws_onnx = cfg.globe_dir / WESPEAKER_FILE
+                ws_pt = WeSpeakerResNet34PT(onnx_path=ws_onnx, orig_sr=FS, freeze=True) if ws_onnx.is_file() else None
+                utmos = load_utmos_bf16()
+            elif stage_idx == 1:
                 hours = cfg.stage1_hours
                 fixed_steps = cfg.stage1_steps
-                peak_lr = 3.0e-4
+                peak_lr = 1.5e-4
+                mas_mult = 1.0
                 for p in cloner.parameters():
                     p.requires_grad_(False)
                 for p in model.parameters():
                     p.requires_grad_(True)
+                mas.requires_grad_(True)
                 cloner.eval()
                 model.train()
+                mas.train()
                 disc.train()
                 globe_ds = None
                 globe_probs = None
@@ -792,14 +1089,17 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                 hours = cfg.stage2_hours
                 fixed_steps = cfg.stage2_steps
                 peak_lr = 3.0e-4
+                mas_mult = 0.0
                 for p in cloner.frontend.parameters():
                     p.requires_grad_(False)
                 for p in cloner.cloner.parameters():
                     p.requires_grad_(True)
                 for p in model.parameters():
                     p.requires_grad_(False)
+                mas.requires_grad_(False)
                 cloner.cloner.train()
                 model.eval()
+                mas.eval()
                 globe_ds = GlobeRefsDataset(cfg.globe_dir)
                 globe_probs = compute_f0_bucket_probs(globe_ds.lf0_means, globe_ds.train_idx)
                 ws_pt = None
@@ -807,15 +1107,18 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
             else:
                 hours = cfg.stage3_hours
                 fixed_steps = cfg.stage3_steps
-                peak_lr = 1.5e-4
+                peak_lr = float(cfg.stage3_peak_lr)
+                mas_mult = 0.25
                 for p in cloner.frontend.parameters():
                     p.requires_grad_(False)
                 for p in cloner.cloner.parameters():
                     p.requires_grad_(True)
                 for p in model.parameters():
                     p.requires_grad_(True)
+                mas.requires_grad_(True)
                 cloner.cloner.train()
                 model.train()
+                mas.train()
                 disc.train()
                 globe_ds = GlobeRefsDataset(cfg.globe_dir)
                 globe_probs = compute_f0_bucket_probs(globe_ds.lf0_means, globe_ds.train_idx)
@@ -825,7 +1128,35 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                 ws_pt = WeSpeakerResNet34PT(onnx_path=ws_onnx, orig_sr=FS, freeze=True) if ws_onnx.is_file() else None
                 utmos = load_utmos_bf16()
 
-            param_groups = build_v08_param_groups(cloner, model, peak_lr=peak_lr, backbone_mult=0.25)
+            if is_mas_stage:
+                param_groups = [
+                    {
+                        "params": (
+                            list(mas.parameters())
+                            + list(model.predictor.emb.parameters())
+                            + list(model.predictor.lang_emb.parameters())
+                            + list(model.predictor.dur_head.parameters())
+                        ),
+                        "lr": peak_lr,
+                        "lr_mult": 1.0,
+                        "group_name": "mas_emb",
+                    },
+                    {
+                        "params": list(model.predictor.encoder.parameters()),
+                        "lr": peak_lr * 0.1,
+                        "lr_mult": 0.1,
+                        "group_name": "mas_enc",
+                    },
+                ]
+            else:
+                param_groups = build_v08_param_groups(
+                    cloner,
+                    model,
+                    peak_lr=peak_lr,
+                    backbone_mult=0.25,
+                    mas=mas,
+                    mas_mult=mas_mult,
+                )
             all_trainable = [p for pg in param_groups for p in pg["params"]]
             opt_g = torch.optim.AdamW(
                 param_groups,
@@ -841,7 +1172,7 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                     weight_decay=0.01,
                     foreach=True,
                 )
-                if stage_idx in (1, 3)
+                if (is_polish_stage or (not is_mas_stage and stage_idx in (1, 3)))
                 else None
             )
 
@@ -851,7 +1182,8 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
             budget_s = max(0.0, hours) * 3600.0
             total_steps = fixed_steps if fixed_steps > 0 else None
             max_steps = fixed_steps if fixed_steps > 0 else 10_000_000
-            eval_every = min(cfg.eval_every, fixed_steps) if fixed_steps > 0 else cfg.eval_every
+            eval_every_base = 500 if is_mas_stage else cfg.eval_every
+            eval_every = min(eval_every_base, fixed_steps) if fixed_steps > 0 else eval_every_base
 
             best_score = -1e9
             best_ev: dict[str, Any] = {}
@@ -862,12 +1194,66 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
             log_loss_sum = 0.0
 
             print(
-                f"[v0.8 stage{stage_idx}] Start | peak_lr={peak_lr:.1e} | langs={len(lang_names)} | "
+                f"[v0.8 {stage_label}] Start | peak_lr={peak_lr:.1e} | langs={len(lang_names)} | "
                 f"budget={'%d steps' % fixed_steps if fixed_steps > 0 else '%.2fh' % hours} | "
                 f"ws_pt={'YES' if ws_pt is not None else 'NO'} | utmos={'YES' if utmos is not None else 'NO'} | "
                 f"RSS={get_rss_mb():.1f}MB",
                 flush=True,
             )
+
+            def _run_mas_eval(cur_step: int) -> None:
+                nonlocal lang_probs, best_score, best_ev
+                mas_per_lang = evaluate_mas_per_lang(
+                    cloner,
+                    model,
+                    mas,
+                    shards,
+                    lang_names,
+                    lf0_mean,
+                    lf0_std,
+                    mcep36_mean,
+                    mcep36_std,
+                    max_clips=4,
+                )
+                dur1_by_lang = {lg: v[1] for lg, v in mas_per_lang.items()}
+                lang_probs = compute_dynamic_lang_probs(lang_names, base_lang_probs, dur1_by_lang, en_floor=0.10)
+                mean_fsum = float(np.mean([v[0] for v in mas_per_lang.values()])) if mas_per_lang else 0.0
+                mean_dur1 = float(np.mean([v[1] for v in mas_per_lang.values()])) if mas_per_lang else 0.0
+                worst = sorted(mas_per_lang.items(), key=lambda kv: kv[1][1], reverse=True)[:3]
+                worst_str = " ".join(
+                    f"{lg}={v[1] * 100:.0f}%(p={lang_probs[lang_names.index(lg)] * 100:.0f}%)"
+                    for lg, v in worst
+                )
+                en_str = ""
+                if "en" in mas_per_lang:
+                    en_d1 = mas_per_lang["en"][1] * 100.0
+                    en_p = lang_probs[lang_names.index("en")] * 100.0
+                    en_str = f" | en={en_d1:.0f}%(p={en_p:.0f}%)"
+                ev_mas: dict[str, Any] = {
+                    "mean_fsum": round(mean_fsum, 4),
+                    "mean_dur1": round(mean_dur1, 4),
+                    "per_lang": {lg: {"fsum": round(v[0], 4), "dur1": round(v[1], 4)} for lg, v in mas_per_lang.items()},
+                    "rss_mb": round(get_rss_mb(), 1),
+                }
+                score_mas = -mean_dur1
+                elapsed_tot = time.perf_counter() - t_global
+                _save_v08_ckpt(
+                    latest_ckpt, cloner, model, mas, disc, ev_mas, "mas", cur_step, elapsed_tot, lang_names
+                )
+                if score_mas > best_score or not best_ckpt.is_file():
+                    best_score = score_mas
+                    best_ev = ev_mas
+                    _save_v08_ckpt(
+                        best_ckpt, cloner, model, mas, disc, ev_mas, "mas", cur_step, elapsed_tot, lang_names
+                    )
+                print(
+                    f"[v0.8 mas EVAL step {cur_step:05d}] mean_fsum={mean_fsum:.3f} "
+                    f"mean_dur1={mean_dur1 * 100:.1f}% | worst: {worst_str}{en_str}",
+                    flush=True,
+                )
+
+            if is_mas_stage:
+                _run_mas_eval(0)
 
             while step < max_steps and not stop_requested:
                 elapsed_stage = time.perf_counter() - t_stage
@@ -875,11 +1261,154 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                     break
                 step += 1
                 time_prog = None if total_steps is not None else (elapsed_stage / max(budget_s, 1.0))
-                cur_lr = _apply_wsd_to_optimizer(opt_g, step, peak_lr, total_steps, time_prog)
+                cur_lr = _apply_wsd_to_optimizer_v08(
+                    opt_g,
+                    step,
+                    peak_lr,
+                    total_steps,
+                    time_prog,
+                    warmup_steps=500 if (is_polish_stage or not cfg.full_decay) else 200,
+                    min_lr=float(cfg.min_lr),
+                    full_decay=bool(cfg.full_decay),
+                )
 
-                if stage_idx == 1:
+                if is_mas_stage:
                     # ---------------------------------------------------------
-                    # STAGE 1: Multilingual IPA + lang_emb + DirectPitchHeadV08
+                    # MAS WARMUP: Align MAS + emb + lang_emb + encoder + dur_head
+                    # ---------------------------------------------------------
+                    lang_choice = str(rng.choice(lang_names, p=lang_probs))
+                    bundle = shards[lang_choice]
+                    ds = bundle.ds
+                    cids = rng.choice(
+                        ds.train_idx,
+                        size=min(cfg.batch_size, len(ds.train_idx)),
+                        replace=len(ds.train_idx) < cfg.batch_size,
+                        p=ds.balanced_probs,
+                    )
+                    bs_cur = len(cids)
+                    fb = prepare_full_batch(
+                        ds, cids, PAD_ID_V08, lf0_mean, lf0_std, mcep36_mean, mcep36_std, rng, noise_std=0.02  # type: ignore[arg-type]
+                    )
+                    lid_t = sample_lang_id_with_dropout(bundle.lang_id, bs_cur, rng, cfg.lang_dropout_p)
+                    enc_spk = torch.zeros((bs_cur, model.predictor.enc_dim), dtype=torch.float32)
+                    enc, log_dur_p = model.predictor.encode_phonemes(
+                        fb["ids"], enc_spk, lang_id=lid_t, p_mask=fb["p_mask"]
+                    )
+                    log_p = mas.log_prob_matrix(
+                        enc,
+                        fb["ac_feats"],
+                        p_lens=fb["p_lens"],
+                        f_lens=fb["f_lens"],
+                        prior_weight=cfg.mas_prior_weight,
+                    )
+                    l_mas = mas.forward_sum_loss(log_p, fb["p_lens"], fb["f_lens"])
+                    f_mask_mas = (
+                        torch.arange(log_p.shape[2], device=log_p.device).unsqueeze(0)
+                        < fb["f_lens"].unsqueeze(1)
+                    ).float()
+                    l_spread = mas_duration_spread_loss(log_p, fb["p_mask"], f_mask_mas)
+                    with torch.no_grad():
+                        durs_list = mas.viterbi_mas(log_p.detach(), fb["p_lens"], fb["f_lens"])
+                    pm = fb["p_mask"]
+                    d_gt = torch.ones_like(log_dur_p)
+                    for bi, d_arr in enumerate(durs_list):
+                        d_gt[bi, : len(d_arr)] = torch.from_numpy(d_arr.astype(np.float32))
+                    l_dur = (((log_dur_p - torch.log(d_gt.clamp(min=1.0))) ** 2) * pm).sum() / pm.sum().clamp(min=1.0)
+                    loss = l_mas + 1.0 * l_spread + 0.3 * l_dur
+                    opt_g.zero_grad(set_to_none=True)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(all_trainable, 2.0)
+                    opt_g.step()
+                    _enforce_v08_zero_invariants(model)
+                elif (
+                    is_polish_stage
+                    and cfg.polish_globe_every > 0
+                    and globe_ds is not None
+                    and globe_probs is not None
+                    and (step % cfg.polish_globe_every == 0)
+                ):
+                    # ---------------------------------------------------------
+                    # POLISH GLOBE STEP (4:1 Mix): Noisy-ref Diff-UTMOS + WeSpeaker + F0
+                    # ---------------------------------------------------------
+                    gb = _sample_globe_balanced_batch(
+                        globe_ds, globe_probs, cfg.batch_size, rng, cfg.min_crop_sec, cfg.max_crop_sec, cfg.ref_aug_prob
+                    )
+                    bs_cur = len(gb["spk_ids"])
+                    text_lang = str(rng.choice(lang_names, p=lang_probs))
+                    text_bundle = shards[text_lang]
+                    text_ds = text_bundle.ds
+                    text_cids = rng.choice(
+                        text_ds.train_idx, size=bs_cur, replace=len(text_ds.train_idx) < bs_cur
+                    )
+                    fb = prepare_full_batch(
+                        text_ds, text_cids, PAD_ID_V08, lf0_mean, lf0_std, mcep36_mean, mcep36_std, rng, noise_std=0.0  # type: ignore[arg-type]
+                    )
+                    lid_t = sample_lang_id_with_dropout(text_bundle.lang_id, bs_cur, rng, cfg.lang_dropout_p)
+
+                    with torch.no_grad():
+                        feats, raw_prosody = cloner.frontend(gb["ref_16k"])
+                        cloner_out = cloner.cloner(feats, raw_prosody=raw_prosody)
+                        enc_spk, dec_spk, dec_film, voc_film, lf0_bias, dur_bias = model.predictor.unpack_conditioning(
+                            cloner_out.film_pack, prosody_stats=cloner_out.prosody_stats
+                        )
+                        enc, log_dur_p = encode_phonemes_detached_guard(
+                            model.predictor,
+                            fb["ids"],
+                            enc_spk,
+                            lang_id=lid_t,
+                            p_mask=fb["p_mask"],
+                            dur_bias=dur_bias,
+                        )
+                        exp_enc, pos_feats, f_mask = _build_predicted_crop_expansion(
+                            enc, log_dur_p, fb["p_lens"], crop_f=cfg.crop_frames, rng=rng
+                        )
+
+                    lf0_p, v_log_p, mcep_p, bap_p, lat_p, h_dec = model.predictor.decode_frames(
+                        exp_enc,
+                        pos_feats,
+                        dec_spk,
+                        dec_film,
+                        style_tokens=cloner_out.style_tokens,
+                        lf0_bias=lf0_bias,
+                        f_mask=f_mask,
+                        style_dropout_p=0.0,
+                        prosody_stats=cloner_out.prosody_stats,
+                        center_z=False,
+                    )
+                    wav_pred = model.vocoder(
+                        torch.clamp(lf0_p, 3.85, 6.2).detach(),
+                        torch.sigmoid(v_log_p).detach(),
+                        mcep_p,
+                        bap_p,
+                        lat_p,
+                        voc_film,
+                    )
+
+                    opt_g.zero_grad(set_to_none=True)
+                    v_prob = torch.sigmoid(v_log_p)
+                    z_f0 = model.predictor.direct_pitch_head.predict_z_f0(h_dec)
+                    l_zf0_zero = z_f0_zero_mean_loss(z_f0, v_prob.detach() * f_mask)
+                    ref_std_tgt = torch.clamp(torch.abs(raw_prosody[:, 1]) * FRONTEND_LF0_STD, min=0.06, max=0.30)
+                    l_f0_dist = f0_distribution_match_loss(
+                        lf0_p, v_prob, f_mask, gb["lf0_means"], ref_lf0_std=ref_std_tgt
+                    )
+                    loss = 2.0 * l_f0_dist + 0.5 * l_zf0_zero + 1e-3 * lat_p.pow(2).mean()
+                    if ws_pt is not None:
+                        emb_pred = ws_pt(wav_pred)
+                        ws_cos = F.cosine_similarity(emb_pred, gb["ws_embs"], dim=-1).mean()
+                        loss = loss + 2.5 * (1.0 - ws_cos)
+                    if utmos is not None:
+                        bi = int(rng.integers(0, bs_cur))
+                        mos = forward_utmos_diff(utmos, wav_pred[bi : bi + 1], 16000)
+                        loss = loss + 2.0 * F.relu(4.35 - mos)
+
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(all_trainable, 2.0)
+                    opt_g.step()
+                    _enforce_v08_zero_invariants(model)
+                elif is_polish_stage:
+                    # ---------------------------------------------------------
+                    # POLISH: Frozen Cloner/Encoder/MAS + Decoder/Vocoder + Diff-UTMOS + GAN + WeSpeaker
                     # ---------------------------------------------------------
                     lang_choice = str(rng.choice(lang_names, p=lang_probs))
                     bundle = shards[lang_choice]
@@ -901,24 +1430,20 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                     with torch.no_grad():
                         feats, raw_prosody = cloner.frontend(ref_16k)
                         cloner_out = cloner.cloner(feats, raw_prosody=raw_prosody)
-
-                    enc_spk, dec_spk, dec_film, voc_film, lf0_bias, dur_bias = model.predictor.unpack_conditioning(
-                        cloner_out.film_pack, prosody_stats=cloner_out.prosody_stats
-                    )
-                    enc, log_dur_p = model.predictor.encode_phonemes(
-                        fb["ids"], enc_spk, lang_id=lid_t, p_mask=fb["p_mask"], dur_bias=dur_bias
-                    )
-                    with torch.no_grad():
+                        enc_spk, dec_spk, dec_film, voc_film, lf0_bias, dur_bias = model.predictor.unpack_conditioning(
+                            cloner_out.film_pack, prosody_stats=cloner_out.prosody_stats
+                        )
+                        enc, _ = model.predictor.encode_phonemes(
+                            fb["ids"], enc_spk, lang_id=lid_t, p_mask=fb["p_mask"], dur_bias=dur_bias
+                        )
                         log_p = mas.log_prob_matrix(
-                            enc, fb["ac_feats"], p_lens=fb["p_lens"], f_lens=fb["f_lens"], prior_weight=1.0
+                            enc,
+                            fb["ac_feats"],
+                            p_lens=fb["p_lens"],
+                            f_lens=fb["f_lens"],
+                            prior_weight=1.0,
                         )
                         durs_list = mas.viterbi_mas(log_p, fb["p_lens"], fb["f_lens"])
-
-                    pm = fb["p_mask"]
-                    d_gt = torch.ones_like(log_dur_p)
-                    for bi, d_arr in enumerate(durs_list):
-                        d_gt[bi, : len(d_arr)] = torch.from_numpy(d_arr.astype(np.float32))
-                    l_dur = (((log_dur_p - torch.log(d_gt.clamp(min=1.0))) ** 2) * pm).sum() / pm.sum().clamp(min=1.0)
 
                     cb = build_crop_tensors_v07(
                         ds, bundle.mcep48_mm, fb["clips"], durs_list, crop_f=cfg.crop_frames, lf0_mean=lf0_mean, rng=rng  # type: ignore[arg-type]
@@ -949,13 +1474,12 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                     z_f0 = model.predictor.direct_pitch_head.predict_z_f0(h_dec)
                     l_zf0_zero = z_f0_zero_mean_loss(z_f0, vm)
 
-                    lat_mask = (torch.rand((bs_cur, 1, 1), device=lat_p.device) > 0.5).float()
                     wav_pred = model.vocoder(
                         torch.clamp(lf0_p, 3.85, 6.2).detach(),
                         torch.sigmoid(v_log_p).detach(),
                         mcep_p,
                         bap_p,
-                        lat_p * lat_mask,
+                        lat_p,
                         voc_film,
                     )
                     wav_gt = cb["wav"]
@@ -995,10 +1519,174 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                         + l_gt_anchor
                         + 1.5 * l_mcep
                         + 2.0 * l_f0
+                        + delta_f0_and_std_loss(lf0_p, cb["lf0"], vm)
+                        + 0.5 * l_zf0_zero
+                        + 0.3 * l_bap
+                        + 0.2 * l_voi
+                        + 2e-4 * lat_p.pow(2).mean()
+                        + gan_w * (0.25 * adv + 0.7 * fm_l)
+                    )
+                    if utmos is not None and (step % 2 == 0):
+                        bi = int(rng.integers(0, bs_cur))
+                        mos = forward_utmos_diff(utmos, wav_pred[bi : bi + 1], 16000)
+                        loss = loss + 1.8 * F.relu(4.35 - mos)
+                    if ws_pt is not None:
+                        emb_pred = ws_pt(wav_pred)
+                        with torch.no_grad():
+                            emb_gt = ws_pt(wav_gt)
+                        ws_cos = F.cosine_similarity(emb_pred, emb_gt, dim=-1).mean()
+                        loss = loss + 1.5 * (1.0 - ws_cos)
+
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(all_trainable, 2.0)
+                    opt_g.step()
+                    _enforce_v08_zero_invariants(model)
+                elif stage_idx == 1:
+                    # ---------------------------------------------------------
+                    # STAGE 1: Multilingual IPA + lang_emb + DirectPitchHeadV08
+                    # ---------------------------------------------------------
+                    lang_choice = str(rng.choice(lang_names, p=lang_probs))
+                    bundle = shards[lang_choice]
+                    ds = bundle.ds
+                    cids = rng.choice(
+                        ds.train_idx,
+                        size=min(cfg.batch_size, len(ds.train_idx)),
+                        replace=len(ds.train_idx) < cfg.batch_size,
+                        p=ds.balanced_probs,
+                    )
+                    bs_cur = len(cids)
+                    fb = prepare_full_batch(
+                        ds, cids, PAD_ID_V08, lf0_mean, lf0_std, mcep36_mean, mcep36_std, rng, noise_std=0.02  # type: ignore[arg-type]
+                    )
+                    lid_t = sample_lang_id_with_dropout(bundle.lang_id, bs_cur, rng, cfg.lang_dropout_p)
+                    ref_16k, _ = _sample_shard_ref_16k(
+                        bundle, cids, rng, cfg.min_crop_sec, cfg.max_crop_sec, cfg.ref_aug_prob
+                    )
+                    with torch.no_grad():
+                        feats, raw_prosody = cloner.frontend(ref_16k)
+                        cloner_out = cloner.cloner(feats, raw_prosody=raw_prosody)
+
+                    enc_spk, dec_spk, dec_film, voc_film, lf0_bias, dur_bias = model.predictor.unpack_conditioning(
+                        cloner_out.film_pack, prosody_stats=cloner_out.prosody_stats
+                    )
+                    enc, log_dur_p = model.predictor.encode_phonemes(
+                        fb["ids"], enc_spk, lang_id=lid_t, p_mask=fb["p_mask"], dur_bias=dur_bias
+                    )
+                    if step % 4 == 0:
+                        log_p = mas.log_prob_matrix(
+                            enc.detach() if step <= 500 else enc,
+                            fb["ac_feats"],
+                            p_lens=fb["p_lens"],
+                            f_lens=fb["f_lens"],
+                            prior_weight=1.0,
+                        )
+                        with torch.no_grad():
+                            durs_list = mas.viterbi_mas(log_p.detach(), fb["p_lens"], fb["f_lens"])
+                        f_mask_mas = (
+                            torch.arange(log_p.shape[2], device=log_p.device).unsqueeze(0)
+                            < fb["f_lens"].unsqueeze(1)
+                        ).float()
+                        l_mas = mas.forward_sum_loss(log_p, fb["p_lens"], fb["f_lens"]) + (
+                            0.25 * mas_duration_spread_loss(log_p, fb["p_mask"], f_mask_mas)
+                        )
+                    else:
+                        with torch.no_grad():
+                            log_p = mas.log_prob_matrix(
+                                enc,
+                                fb["ac_feats"],
+                                p_lens=fb["p_lens"],
+                                f_lens=fb["f_lens"],
+                                prior_weight=1.0,
+                            )
+                            durs_list = mas.viterbi_mas(log_p, fb["p_lens"], fb["f_lens"])
+                        l_mas = enc.new_zeros(())
+
+                    pm = fb["p_mask"]
+                    d_gt = torch.ones_like(log_dur_p)
+                    for bi, d_arr in enumerate(durs_list):
+                        d_gt[bi, : len(d_arr)] = torch.from_numpy(d_arr.astype(np.float32))
+                    l_dur = (((log_dur_p - torch.log(d_gt.clamp(min=1.0))) ** 2) * pm).sum() / pm.sum().clamp(min=1.0)
+
+                    cb = build_crop_tensors_v07(
+                        ds, bundle.mcep48_mm, fb["clips"], durs_list, crop_f=cfg.crop_frames, lf0_mean=lf0_mean, rng=rng  # type: ignore[arg-type]
+                    )
+                    b_idx = torch.arange(bs_cur).unsqueeze(1)
+                    exp_enc = enc[b_idx, cb["p2f"], :]
+                    lf0_p, v_log_p, mcep_p, bap_p, lat_p, h_dec = model.predictor.decode_frames(
+                        exp_enc,
+                        cb["pos"],
+                        dec_spk,
+                        dec_film,
+                        style_tokens=cloner_out.style_tokens,
+                        lf0_bias=lf0_bias,
+                        f_mask=cb["f_mask"],
+                        style_dropout_p=0.0,
+                        prosody_stats=cloner_out.prosody_stats,
+                        center_z=False,
+                    )
+
+                    fm = cb["f_mask"]
+                    fm_sum = fm.sum().clamp(min=1.0)
+                    vm = (cb["v"] > 0.5).float() * fm
+
+                    l_mcep = mcep48_l1_loss(mcep_p, cb["mcep"], fm, hi_weight=1.5)
+                    l_bap = (torch.abs(bap_p - cb["bap"]) * fm.unsqueeze(-1)).sum() / (fm_sum * N_BAP)
+                    l_f0 = (torch.abs(lf0_p - cb["lf0"]) * vm).sum() / vm.sum().clamp(min=1.0)
+                    l_voi = (F.binary_cross_entropy_with_logits(v_log_p, cb["v"], reduction="none") * fm).sum() / fm_sum
+                    z_f0 = model.predictor.direct_pitch_head.predict_z_f0(h_dec)
+                    l_zf0_zero = z_f0_zero_mean_loss(z_f0, vm)
+
+                    wav_pred = model.vocoder(
+                        torch.clamp(lf0_p, 3.85, 6.2).detach(),
+                        torch.sigmoid(v_log_p).detach(),
+                        mcep_p,
+                        bap_p,
+                        lat_p,
+                        voc_film,
+                    )
+                    wav_gt = cb["wav"]
+                    sc, mag, mel80, band, lm512_p, lm512_t, lm1024_p, lm1024_t = criterion(wav_pred, wav_gt)
+
+                    wav_gt_voc = model.vocoder(cb["lf0"], cb["v"], cb["mcep"], cb["bap"], None, voc_film)
+                    sc_gt, mag_gt, mel80_gt, _, _, _, _, _ = criterion(wav_gt_voc, wav_gt)
+                    l_gt_anchor = 0.5 * mel80_gt + 0.5 * (sc_gt + mag_gt)
+
+                    if opt_d is not None and step % 4 == 0:
+                        opt_d.zero_grad(set_to_none=True)
+                        dr_o, _ = disc(wav_gt, lm512_t.detach(), lm1024_t.detach())
+                        df_o, _ = disc(wav_pred.detach(), lm512_p.detach(), lm1024_p.detach())
+                        d_loss = (
+                            0.5
+                            * sum(torch.mean((r - 1.0) ** 2) + torch.mean(f**2) for r, f in zip(dr_o, df_o))
+                            / len(dr_o)
+                        )
+                        d_loss.backward()
+                        torch.nn.utils.clip_grad_norm_(disc.parameters(), 2.0)
+                        opt_d.step()
+
+                    opt_g.zero_grad(set_to_none=True)
+                    with torch.no_grad():
+                        _, r_feats = disc(wav_gt, lm512_t.detach(), lm1024_t.detach())
+                    f_outs, f_feats = disc(wav_pred, lm512_p, lm1024_p)
+                    adv = sum(torch.mean((fo - 1.0) ** 2) for fo in f_outs) / len(f_outs)
+                    fm_l = sum(F.l1_loss(ff, rf.detach()) for ff, rf in zip(f_feats, r_feats)) / len(f_feats)
+                    gan_w = min(1.0, step / 100.0)
+
+                    loss = (
+                        sc
+                        + mag
+                        + 2.0 * mel80
+                        + 0.5 * band
+                        + 0.5 * F.l1_loss(wav_pred, wav_gt)
+                        + l_gt_anchor
+                        + 1.5 * l_mcep
+                        + 2.0 * l_f0
+                        + delta_f0_and_std_loss(lf0_p, cb["lf0"], vm)
                         + 0.5 * l_zf0_zero
                         + 0.3 * l_bap
                         + 0.2 * l_voi
                         + 0.3 * l_dur
+                        + 0.5 * l_mas
                         + 1e-3 * lat_p.pow(2).mean()
                         + gan_w * (0.15 * adv + 0.5 * fm_l)
                     )
@@ -1101,7 +1789,16 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                         local_sids = [int(c["speaker_id"]) for c in fb["clips"]]
                         batch_spk_ids = [bundle.spk_offset + sid for sid in local_sids]
                         lf0_spk_tgt = torch.tensor(
-                            [bundle.spk_lf0_means.get(sid, lf0_mean) for sid in local_sids],
+                            [
+                                float(bundle.spk_lf0_means.get(sid, lf0_mean))
+                                if isinstance(bundle.spk_lf0_means, dict)
+                                else (
+                                    float(bundle.spk_lf0_means[sid])
+                                    if 0 <= sid < len(bundle.spk_lf0_means)
+                                    else float(lf0_mean)
+                                )
+                                for sid in local_sids
+                            ],
                             dtype=torch.float32,
                         )
 
@@ -1118,11 +1815,26 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                         enc, log_dur_p = model.predictor.encode_phonemes(
                             fb["ids"], enc_spk, lang_id=lid_t, p_mask=fb["p_mask"], dur_bias=dur_bias
                         )
-                        with torch.no_grad():
+                        if step % 4 == 0:
                             log_p = mas.log_prob_matrix(
                                 enc, fb["ac_feats"], p_lens=fb["p_lens"], f_lens=fb["f_lens"], prior_weight=1.0
                             )
-                            durs_list = mas.viterbi_mas(log_p, fb["p_lens"], fb["f_lens"])
+                            with torch.no_grad():
+                                durs_list = mas.viterbi_mas(log_p.detach(), fb["p_lens"], fb["f_lens"])
+                            f_mask_mas = (
+                                torch.arange(log_p.shape[2], device=log_p.device).unsqueeze(0)
+                                < fb["f_lens"].unsqueeze(1)
+                            ).float()
+                            l_mas = mas.forward_sum_loss(log_p, fb["p_lens"], fb["f_lens"]) + (
+                                0.25 * mas_duration_spread_loss(log_p, fb["p_mask"], f_mask_mas)
+                            )
+                        else:
+                            with torch.no_grad():
+                                log_p = mas.log_prob_matrix(
+                                    enc, fb["ac_feats"], p_lens=fb["p_lens"], f_lens=fb["f_lens"], prior_weight=1.0
+                                )
+                                durs_list = mas.viterbi_mas(log_p, fb["p_lens"], fb["f_lens"])
+                            l_mas = enc.new_zeros(())
 
                         pm = fb["p_mask"]
                         d_gt = torch.ones_like(log_dur_p)
@@ -1161,7 +1873,7 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                         l_zf0_zero = z_f0_zero_mean_loss(z_f0, vm)
                         l_pros = F.mse_loss(cloner_out.prosody_stats, raw_prosody.detach())
 
-                        ref_std_tgt = torch.clamp(torch.abs(raw_prosody[:, 1]) * lf0_std * 0.5, min=0.06, max=0.22)
+                        ref_std_tgt = torch.clamp(torch.abs(raw_prosody[:, 1]) * FRONTEND_LF0_STD, min=0.06, max=0.30)
                         l_f0_dist = f0_distribution_match_loss(
                             lf0_p, torch.sigmoid(v_log_p), fm, lf0_spk_tgt, ref_lf0_std=ref_std_tgt
                         )
@@ -1215,12 +1927,14 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                             + l_gt_anchor
                             + 1.5 * l_mcep
                             + 1.5 * l_f0
+                            + delta_f0_and_std_loss(lf0_p, cb["lf0"], vm)
                             + 2.5 * l_f0_dist
                             + 0.5 * l_zf0_zero
                             + 0.5 * l_pros
                             + 0.3 * l_bap
                             + 0.2 * l_voi
                             + 0.3 * l_dur
+                            + 0.5 * l_mas
                             + 0.5 * l_disp
                             + 0.1 * l_orth
                             + 1e-3 * lat_p.pow(2).mean()
@@ -1305,7 +2019,7 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                         l_zf0_zero = z_f0_zero_mean_loss(z_f0, v_prob.detach() * f_mask)
                         l_pros = F.mse_loss(cloner_out.prosody_stats, raw_prosody.detach())
 
-                        ref_std_tgt = torch.clamp(torch.abs(raw_prosody[:, 1]) * lf0_std * 0.5, min=0.06, max=0.22)
+                        ref_std_tgt = torch.clamp(torch.abs(raw_prosody[:, 1]) * FRONTEND_LF0_STD, min=0.06, max=0.30)
                         l_f0_dist = f0_distribution_match_loss(
                             lf0_p, v_prob, f_mask, gb["lf0_means"], ref_lf0_std=ref_std_tgt
                         )
@@ -1352,7 +2066,7 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                     sps = log_cnt / max(now - t_log, 1e-6)
                     avg_l = log_loss_sum / max(log_cnt, 1)
                     print(
-                        f"[v0.8 s{stage_idx} step {step:05d} | {(now - t_stage) / 60.0:5.1f}m] "
+                        f"[v0.8 {short_tag} step {step:05d} | {(now - t_stage) / 60.0:5.1f}m] "
                         f"{sps:.2f} step/s | lr={cur_lr:.2e} | loss={avg_l:.3f} | RSS={get_rss_mb():.1f}MB",
                         flush=True,
                     )
@@ -1367,85 +2081,133 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
                     total_steps is None and (time.perf_counter() - t_stage) >= budget_s
                 )
                 if step % eval_every == 0 or is_final_step:
-                    ev_v04 = (
-                        evaluate_v08_v04_unseen(cloner, model, en_bundle, all_en_spk_to_clips, ws_pt, utmos)
-                        if stage_idx in (1, 3)
-                        else {"utmos": 0.0, "ws_cos": 0.0, "alk_cos": 0.0, "mcd": 0.0}
-                    )
-                    ev_globe = (
-                        evaluate_v08_globe_unseen(
-                            cloner,
-                            model,
-                            globe_ds,
-                            en_bundle,
-                            ws_pt,
-                            utmos,
-                            max_speakers=30,
-                            cloner_only=(stage_idx == 2),
-                        )
-                        if globe_ds is not None
-                        else {"utmos": 0.0, "ws_cos": 0.0, "alk_cos": 0.0, "n_spks": 0}
-                    )
-                    ev = {
-                        "v04_unseen": ev_v04,
-                        "globe_unseen": ev_globe,
-                        "rss_mb": round(get_rss_mb(), 1),
-                    }
-                    if stage_idx == 1:
-                        score = ev_v04["utmos"] - 0.1 * ev_v04["mcd"]
-                    elif stage_idx == 2:
-                        score = 0.5 * ev_globe["ws_cos"] + 0.5 * ev_globe["alk_cos"]
+                    if is_mas_stage:
+                        _run_mas_eval(step)
                     else:
-                        score = (
-                            0.35 * ev_v04["utmos"]
-                            + 0.35 * ev_globe["utmos"]
-                            + 0.60 * ev_v04["ws_cos"]
-                            + 0.80 * ev_globe["ws_cos"]
+                        ev_v04 = (
+                            evaluate_v08_v04_unseen(
+                                cloner,
+                                model,
+                                en_bundle,
+                                all_en_spk_to_clips,
+                                ws_pt,
+                                utmos,
+                                mas=mas,
+                                lf0_mean=lf0_mean,
+                                lf0_std=lf0_std,
+                                mcep36_mean=mcep36_mean,
+                                mcep36_std=mcep36_std,
+                            )
+                            if (is_polish_stage or stage_idx in (1, 3))
+                            else {"utmos": 0.0, "ws_cos": 0.0, "alk_cos": 0.0, "mcd": 0.0, "mas_fsum": 0.0, "pct_dur1": 0.0}
                         )
-
-                    elapsed_tot = time.perf_counter() - t_global
-                    _save_v08_ckpt(
-                        latest_ckpt, cloner, model, mas, disc, ev, f"stage{stage_idx}", step, elapsed_tot, lang_names
-                    )
-                    if stage_idx == 3:
-                        _save_v08_ckpt(
-                            joint_latest_ckpt, cloner, model, mas, disc, ev, "joint", step, elapsed_tot, lang_names
+                        ev_globe = (
+                            evaluate_v08_globe_unseen(
+                                cloner,
+                                model,
+                                globe_ds,
+                                en_bundle,
+                                ws_pt,
+                                utmos,
+                                max_speakers=30,
+                                cloner_only=(stage_idx == 2),
+                            )
+                            if globe_ds is not None
+                            else {"utmos": 0.0, "ws_cos": 0.0, "alk_cos": 0.0, "n_spks": 0}
                         )
-
-                    if score > best_score or not best_ckpt.is_file():
-                        best_score = score
-                        best_ev = ev
-                        _save_v08_ckpt(
-                            best_ckpt, cloner, model, mas, disc, ev, f"stage{stage_idx}", step, elapsed_tot, lang_names
-                        )
-                        if stage_idx == 3:
-                            _save_v08_ckpt(
-                                joint_best_ckpt, cloner, model, mas, disc, ev, "joint", step, elapsed_tot, lang_names
+                        if stage_idx in (1, 3) and len(lang_names) > 1:
+                            mas_per_lang = evaluate_mas_per_lang(
+                                cloner,
+                                model,
+                                mas,
+                                shards,
+                                lang_names,
+                                lf0_mean,
+                                lf0_std,
+                                mcep36_mean,
+                                mcep36_std,
+                                max_clips=4,
+                            )
+                            dur1_by_lang = {lg: v[1] for lg, v in mas_per_lang.items()}
+                            lang_probs = compute_dynamic_lang_probs(
+                                lang_names, base_lang_probs, dur1_by_lang, en_floor=0.10
+                            )
+                        ev = {
+                            "v04_unseen": ev_v04,
+                            "globe_unseen": ev_globe,
+                            "rss_mb": round(get_rss_mb(), 1),
+                        }
+                        if stage_idx == 1:
+                            score = ev_v04["utmos"] - 0.1 * ev_v04["mcd"]
+                        elif stage_idx == 2:
+                            score = 0.5 * ev_globe["ws_cos"] + 0.5 * ev_globe["alk_cos"]
+                        else:
+                            score = (
+                                0.35 * ev_v04["utmos"]
+                                + 0.35 * ev_globe["utmos"]
+                                + 0.60 * ev_v04["ws_cos"]
+                                + 0.80 * ev_globe["ws_cos"]
                             )
 
-                    print(
-                        f"[v0.8 s{stage_idx} EVAL step {step:05d}] "
-                        f"v04_unseen(ws={ev_v04['ws_cos']:.3f} alk={ev_v04['alk_cos']:.3f} "
-                        f"utmos={ev_v04['utmos']:.3f} mcd={ev_v04['mcd']:.2f}) | "
-                        f"globe_unseen[{ev_globe['n_spks']}](ws={ev_globe['ws_cos']:.3f} "
-                        f"alk={ev_globe['alk_cos']:.3f} utmos={ev_globe['utmos']:.3f}) | "
-                        f"score={score:.3f} RSS={ev['rss_mb']:.1f}MB",
-                        flush=True,
-                    )
+                        elapsed_tot = time.perf_counter() - t_global
+                        _save_v08_ckpt(
+                            latest_ckpt, cloner, model, mas, disc, ev, stage_label, step, elapsed_tot, lang_names
+                        )
+                        if stage_idx == 3 or is_polish_stage:
+                            _save_v08_ckpt(
+                                joint_latest_ckpt, cloner, model, mas, disc, ev, "joint", step, elapsed_tot, lang_names
+                            )
 
-                    if stage_idx == 1:
-                        cloner.eval()
-                        model.train()
-                        disc.train()
-                    elif stage_idx == 2:
-                        cloner.cloner.train()
-                        model.eval()
-                    else:
-                        cloner.cloner.train()
-                        model.train()
-                        disc.train()
+                        if score > best_score or not best_ckpt.is_file():
+                            best_score = score
+                            best_ev = ev
+                            _save_v08_ckpt(
+                                best_ckpt, cloner, model, mas, disc, ev, stage_label, step, elapsed_tot, lang_names
+                            )
+                            if stage_idx == 3 or is_polish_stage:
+                                _save_v08_ckpt(
+                                    joint_best_ckpt, cloner, model, mas, disc, ev, "joint", step, elapsed_tot, lang_names
+                                )
 
-            results[f"stage{stage_idx}"] = {
+                        print(
+                            f"[v0.8 {short_tag} EVAL step {step:05d}] "
+                            f"v04_unseen(ws={ev_v04['ws_cos']:.3f} alk={ev_v04['alk_cos']:.3f} "
+                            f"utmos={ev_v04['utmos']:.3f} mcd={ev_v04['mcd']:.2f} "
+                            f"mas_fsum={ev_v04.get('mas_fsum', 0.0):.3f} dur1={ev_v04.get('pct_dur1', 0.0):.1f}%) | "
+                            f"globe_unseen[{ev_globe['n_spks']}](ws={ev_globe['ws_cos']:.3f} "
+                            f"alk={ev_globe['alk_cos']:.3f} utmos={ev_globe['utmos']:.3f}) | "
+                            f"score={score:.3f} RSS={ev['rss_mb']:.1f}MB",
+                            flush=True,
+                        )
+
+                        if is_polish_stage:
+                            cloner.eval()
+                            mas.eval()
+                            model.train()
+                            for mod in (
+                                model.predictor.emb,
+                                model.predictor.lang_emb,
+                                model.predictor.encoder,
+                                model.predictor.dur_head,
+                            ):
+                                mod.eval()
+                            disc.train()
+                        elif stage_idx == 1:
+                            cloner.eval()
+                            model.train()
+                            mas.train()
+                            disc.train()
+                        elif stage_idx == 2:
+                            cloner.cloner.train()
+                            model.eval()
+                            mas.eval()
+                        else:
+                            cloner.cloner.train()
+                            model.train()
+                            mas.train()
+                            disc.train()
+
+            results[stage_label] = {
                 "steps": step,
                 "best_ckpt": str(best_ckpt),
                 "latest_ckpt": str(latest_ckpt),
@@ -1465,7 +2227,7 @@ def train_v08(cfg: V08TrainConfig) -> dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Chotu TTS v0.8 3-Stage Multilingual Curriculum Trainer (No EMA).")
-    ap.add_argument("--stage", choices=["1", "2", "3", "all"], default="all")
+    ap.add_argument("--stage", choices=["1", "2", "3", "mas", "polish", "all"], default="all")
     ap.add_argument("--warmstart", type=Path, default=None, help="Path to v0.7 checkpoint for warmstart")
     ap.add_argument("--resume", type=Path, default=None, help="Path to existing v0.8 checkpoint to resume")
     ap.add_argument("--v04-dir", type=Path, default=Path("/root/tiny_dsp_tts/data/v04_data"))
@@ -1476,14 +2238,24 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--stage1-hours", type=float, default=4.0)
     ap.add_argument("--stage2-hours", type=float, default=2.0)
     ap.add_argument("--stage3-hours", type=float, default=6.0)
+    ap.add_argument("--mas-hours", type=float, default=1.0)
+    ap.add_argument("--polish-hours", type=float, default=20.0)
     ap.add_argument("--stage1-steps", type=int, default=0)
     ap.add_argument("--stage2-steps", type=int, default=0)
     ap.add_argument("--stage3-steps", type=int, default=0)
+    ap.add_argument("--mas-steps", type=int, default=0)
+    ap.add_argument("--polish-steps", type=int, default=0)
+    ap.add_argument("--polish-globe-every", type=int, default=0)
+    ap.add_argument("--mas-prior-weight", type=float, default=2.0)
+    ap.add_argument("--mas-init-log-temp", type=float, default=0.5)
+    ap.add_argument("--stage3-peak-lr", type=float, default=1.5e-4)
+    ap.add_argument("--min-lr", type=float, default=1e-5)
+    ap.add_argument("--full-decay", action="store_true")
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--crop-frames", type=int, default=64)
     ap.add_argument("--eval-every", type=int, default=1000)
-    ap.add_argument("--lang-temp-alpha", type=float, default=0.5)
-    ap.add_argument("--lang-dropout-p", type=float, default=0.15)
+    ap.add_argument("--lang-temp-alpha", type=float, default=0.65)
+    ap.add_argument("--lang-dropout-p", type=float, default=0.35)
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args(argv)
@@ -1501,9 +2273,19 @@ def main(argv: Sequence[str] | None = None) -> None:
             stage1_hours=args.stage1_hours,
             stage2_hours=args.stage2_hours,
             stage3_hours=args.stage3_hours,
+            mas_hours=args.mas_hours,
+            polish_hours=args.polish_hours,
             stage1_steps=args.stage1_steps,
             stage2_steps=args.stage2_steps,
             stage3_steps=args.stage3_steps,
+            mas_steps=args.mas_steps,
+            polish_steps=args.polish_steps,
+            polish_globe_every=args.polish_globe_every,
+            mas_prior_weight=args.mas_prior_weight,
+            mas_init_log_temp=args.mas_init_log_temp,
+            stage3_peak_lr=args.stage3_peak_lr,
+            min_lr=args.min_lr,
+            full_decay=args.full_decay,
             batch_size=args.batch_size,
             crop_frames=args.crop_frames,
             eval_every=args.eval_every,
@@ -1525,9 +2307,12 @@ __all__ = [
     "Tier2LangDataset",
     "LangShardBundle",
     "compute_lang_sampling_probs",
+    "compute_dynamic_lang_probs",
+    "evaluate_mas_per_lang",
     "sample_lang_id_with_dropout",
     "encode_phonemes_detached_guard",
     "z_f0_zero_mean_loss",
+    "mas_duration_spread_loss",
     "build_v08_param_groups",
     "compute_wsd_lr",
     "discover_multilingual_shards",

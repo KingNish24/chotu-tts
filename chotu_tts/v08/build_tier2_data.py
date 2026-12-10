@@ -4,11 +4,12 @@ Streams zero-auth open Hugging Face datasets (`streaming=True`, zero giant parqu
 for the 17 non-English Tier 2 languages (`en` reuses existing `v04_data` + `v07_mcep48`), plus
 optional `--build-globe10k` streaming up to 10,000 speakers from `MushanW/GLOBE_V2`.
 
-Verified open zero-auth sources:
+Verified open zero-auth studio sources (>=22 kHz):
   - EU 7 (`es, fr, de, it, pt, nl, pl`): `ylacombe/cml-tts` (24 kHz)
-  - Indic (`hi, bn, ta, te, mr, ur`): `google/fleurs` (`hi_in, bn_in, ta_in, te_in, mr_in, ur_pk`)
-    + optional `SPRINGLab/IndicTTS-{Hindi,Bengali,Tamil,Telugu,Marathi}` up to `--hours-per-lang`
-  - Global (`ru, ar, tr, ko`): `google/fleurs` (`ru_ru, ar_eg, tr_tr, ko_kr`)
+  - Indic 5 (`hi, bn, ta, te, mr`): `SPRINGLab/IndicTTS-{Hindi,_Bengali,_Tamil,_Marathi}`, `arpit-tiwari/syspin-telugu-tts`
+  - Global 4 (`ru, ar, tr, ko`): `davidguzmanr/CSS10-Multilingual-LJSpeech` (`Russian`), `NeoBoy/arabic-tts-wav-24k`,
+    `Anilosan15/Turkish_TTS_Data`, `Bingsu/KSS_Dataset`
+  - Fallback-only (`ur`): `google/fleurs` (`ur_pk`)
 
 Each language shard `<out-dir>/<lang>/` is resumable (skipped when `DONE` exists) and stores:
   - `audio.ogg.bin`, `audio_offsets.npy`, `audio_lens.npy`, `pcm_lens.npy`
@@ -24,11 +25,15 @@ import collections
 import io
 import json
 import math
+import os
 import shutil
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
+
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "0")
 
 import numpy as np
 import soundfile as sf
@@ -83,6 +88,42 @@ CML_TTS_CONFIGS: dict[str, str] = {
     "pt": "portuguese",
     "nl": "dutch",
     "pl": "polish",
+}
+
+STUDIO_TTS_SOURCES: dict[str, tuple[str, str | None, str, tuple[str, ...], tuple[str, ...]]] = {
+    "hi": ("SPRINGLab/IndicTTS-Hindi", None, "train", ("text", "transcript"), ("gender", "speaker_id", "speaker")),
+    "bn": ("SPRINGLab/IndicTTS_Bengali", None, "train", ("text", "transcript"), ("gender", "speaker_id", "speaker")),
+    "ta": ("SPRINGLab/IndicTTS_Tamil", None, "train", ("text", "transcript"), ("gender", "speaker_id", "speaker")),
+    "te": (
+        "arpit-tiwari/syspin-telugu-tts",
+        None,
+        "train",
+        ("sentence", "text", "transcript"),
+        ("speaker_id", "speaker", "gender"),
+    ),
+    "mr": ("SPRINGLab/IndicTTS_Marathi", None, "train", ("text", "transcript"), ("gender", "speaker_id", "speaker")),
+    "ru": (
+        "davidguzmanr/CSS10-Multilingual-LJSpeech",
+        "Russian",
+        "train",
+        ("text", "transcript", "normalized_text"),
+        ("speaker", "speaker_id"),
+    ),
+    "ar": (
+        "NeoBoy/arabic-tts-wav-24k",
+        None,
+        "train",
+        ("text", "transcription", "transcript"),
+        ("speaker", "speaker_id", "gender"),
+    ),
+    "tr": ("Anilosan15/Turkish_TTS_Data", None, "train", ("text", "transcript"), ("speaker", "speaker_id")),
+    "ko": (
+        "Bingsu/KSS_Dataset",
+        None,
+        "train",
+        ("expanded_script", "original_script", "text"),
+        ("speaker", "speaker_id"),
+    ),
 }
 
 FLEURS_REPO = "google/fleurs"
@@ -140,10 +181,43 @@ def encode_ogg_vorbis_compact(pcm_f32: np.ndarray, sr: int = FS, quality: float 
     return buf.getvalue()
 
 
+def trim_silence_24k(
+    pcm_24k: np.ndarray,
+    frame: int = 240,
+    top_db: float = 40.0,
+    margin: int = 2400,
+) -> np.ndarray:
+    """Trim leading/trailing silence using 10ms RMS energy (-40 dB below peak) with 100ms margin."""
+    x = np.asarray(pcm_24k, dtype=np.float32).ravel()
+    if x.size < frame:
+        return x
+    peak = float(np.max(np.abs(x)))
+    if not math.isfinite(peak) or peak <= 1e-8:
+        return np.empty(0, dtype=np.float32)
+
+    n_frames = x.size // frame
+    frames = x[: n_frames * frame].reshape(n_frames, frame)
+    frame_rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    thresh = peak * (10.0 ** (-float(top_db) / 20.0))
+    active = np.flatnonzero(frame_rms >= thresh)
+    if active.size == 0:
+        return np.empty(0, dtype=np.float32)
+
+    start = max(0, int(active[0]) * frame - int(margin))
+    end = min(int(x.size), (int(active[-1]) + 1) * frame + int(margin))
+    return x[start:end]
+
+
 def _decode_hf_audio_field(aud_obj: Any) -> tuple[np.ndarray, int] | None:
-    """Extract `(pcm_float32, sr)` from a Hugging Face `datasets` audio dict/object."""
+    """Extract `(pcm_float32, sr)` from a Hugging Face `datasets` / parquet audio dict/bytes."""
     if aud_obj is None:
         return None
+    if isinstance(aud_obj, (bytes, bytearray, memoryview)):
+        try:
+            wav, sr = sf.read(io.BytesIO(bytes(aud_obj)), dtype="float32")
+            return np.asarray(wav, dtype=np.float32), int(sr)
+        except Exception:
+            return None
     if isinstance(aud_obj, dict):
         if aud_obj.get("array") is not None and aud_obj.get("sampling_rate"):
             return np.asarray(aud_obj["array"], dtype=np.float32), int(aud_obj["sampling_rate"])
@@ -205,6 +279,7 @@ class Tier2ShardWriter:
         min_sec: float = 1.5,
         max_sec: float = 12.0,
         eval_frac: float = 0.02,
+        max_hours_per_speaker: float = 0.0,
     ) -> None:
         self.lang = str(lang)
         self.lang_id = get_lang_id(self.lang)
@@ -217,6 +292,7 @@ class Tier2ShardWriter:
         self.min_sec = float(min_sec)
         self.max_sec = float(max_sec)
         self.eval_frac = float(eval_frac)
+        self.max_hours_per_speaker = float(max_hours_per_speaker)
 
         self._ogg_path = self.out_dir / "audio.ogg.bin"
         self._mcep48_bin = self.out_dir / "_mcep48.f16.bin"
@@ -244,6 +320,7 @@ class Tier2ShardWriter:
         self.phoneme_offsets: list[int] = [0]
         self.speaker_ids: list[int] = []
         self.speaker_name_to_id: dict[str, int] = {}
+        self._spk_samples: dict[str, int] = {}
         self.clip_embs: list[np.ndarray] = []
         self.alkove_embs: list[np.ndarray] = []
 
@@ -275,7 +352,20 @@ class Tier2ShardWriter:
         if self._closed:
             raise RuntimeError("Tier2ShardWriter is already finalized/closed.")
 
+        spk_k = (speaker_key or "").strip()
+        if (
+            self.max_hours_per_speaker > 0.0
+            and spk_k
+            and (self._spk_samples.get(spk_k, 0) / float(FS * 3600)) >= self.max_hours_per_speaker
+        ):
+            return False
+
         x = np.asarray(pcm_24k, dtype=np.float32).ravel()
+        if x.size == 0 or not bool(np.all(np.isfinite(x))):
+            return False
+
+        # Trim leading/trailing silence (10ms RMS, -40 dB below peak, 100ms margin)
+        x = trim_silence_24k(x, frame=240, top_db=40.0, margin=2400)
         dur_s = len(x) / float(FS)
         if dur_s < self.min_sec or dur_s > self.max_sec:
             return False
@@ -283,9 +373,11 @@ class Tier2ShardWriter:
         rms = float(np.sqrt(np.mean(x * x) + 1e-12))
         if not math.isfinite(rms) or rms < 0.008:
             return False
+        # Normalize clip RMS to -20 dBFS (0.10) to align Tier 2 mcep0 with LibriTTS-R, then peak-limit
+        x = (x * np.float32(0.10 / rms)).astype(np.float32, copy=False)
         peak = float(np.max(np.abs(x)))
-        if peak > 0.99:
-            x = x * (0.95 / peak)
+        if peak > 0.95:
+            x = (x * np.float32(0.95 / peak)).astype(np.float32, copy=False)
 
         if phoneme_ids is not None:
             ids = [int(i) for i in phoneme_ids if 0 <= int(i) < PAD_ID_V08]
@@ -352,6 +444,7 @@ class Tier2ShardWriter:
         if spk_str not in self.speaker_name_to_id:
             self.speaker_name_to_id[spk_str] = len(self.speaker_name_to_id)
         self.speaker_ids.append(self.speaker_name_to_id[spk_str])
+        self._spk_samples[spk_str] = self._spk_samples.get(spk_str, 0) + len(x)
         self.clip_embs.append(ws_e.astype(np.float32))
 
         vm = voi > 0.5
@@ -498,15 +591,193 @@ def _load_hf_stream(repo_id: str, config_name: str | None = None, split: str = "
     return ds
 
 
+def _discover_hf_parquet_shards(
+    repo_id: str,
+    config_name: str | None = None,
+    split: str = "train",
+) -> tuple[list[str], str | None]:
+    """List matching `.parquet` shards on HF Hub (`main` first, then `refs/convert/parquet`)."""
+    from huggingface_hub import HfApi
+
+    api = HfApi()
+    split_l = split.lower()
+    cfg_prefix = f"{config_name.lower()}/" if config_name else None
+
+    for rev in (None, "refs/convert/parquet"):
+        try:
+            all_files = api.list_repo_files(repo_id, repo_type="dataset", revision=rev)
+        except Exception:
+            continue
+        matched: list[str] = []
+        for fpath in all_files:
+            fl = fpath.lower()
+            if not fl.endswith(".parquet"):
+                continue
+            if cfg_prefix is not None and not fl.startswith(cfg_prefix):
+                continue
+            fname = fl.rsplit("/", 1)[-1]
+            in_split_dir = f"/{split_l}/" in fl or fl.startswith(f"{split_l}/")
+            is_split_file = (
+                fname.startswith(f"{split_l}-")
+                or fname.startswith(f"{split_l}_")
+                or fname == f"{split_l}.parquet"
+            )
+            if in_split_dir or is_split_file:
+                matched.append(fpath)
+        if matched:
+            matched.sort()
+            if len(matched) >= 2:
+                half = (len(matched) + 1) // 2
+                interleaved: list[str] = []
+                for i in range(half):
+                    interleaved.append(matched[i])
+                    if i + half < len(matched):
+                        interleaved.append(matched[i + half])
+                matched = interleaved
+            return matched, rev
+    return [], None
+
+
+def _iter_hf_rows(
+    repo_id: str,
+    config_name: str | None = None,
+    split: str = "train",
+    columns: Sequence[str] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Stream rows with low RAM via PyArrow parquet row-groups, falling back to `datasets` only if needed."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
+
+    try:
+        pa.set_memory_pool(pa.system_memory_pool())
+    except Exception:
+        pass
+
+    shards, rev = _discover_hf_parquet_shards(repo_id, config_name=config_name, split=split)
+    if shards:
+        with tempfile.TemporaryDirectory(prefix="tier2_pq_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            for shard in shards:
+                local_shard = Path(
+                    hf_hub_download(
+                        repo_id=repo_id,
+                        filename=shard,
+                        repo_type="dataset",
+                        revision=rev,
+                        local_dir=str(tmp_path),
+                    )
+                )
+                try:
+                    pf = pq.ParquetFile(str(local_shard), pre_buffer=False, buffer_size=65536)
+                    avail_cols = set(pf.schema_arrow.names)
+                    read_cols = [c for c in columns if c in avail_cols] if columns else list(pf.schema_arrow.names)
+                    if not read_cols:
+                        del pf
+                        continue
+                    for batch in pf.iter_batches(batch_size=8, columns=read_cols, use_threads=False):
+                        col_arrays = {c: batch.column(i) for i, c in enumerate(read_cols)}
+                        n_rows = batch.num_rows
+                        for ri in range(n_rows):
+                            yield {c: col_arrays[c][ri].as_py() for c in read_cols}
+                        del col_arrays, batch
+                        trim_memory()
+                    del pf
+                finally:
+                    try:
+                        local_shard.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    trim_memory()
+        return
+
+    # Fallback to `datasets` streaming only if parquet listing returns nothing
+    ds = _load_hf_stream(repo_id, config_name=config_name, split=split)
+    for idx, row in enumerate(ds):
+        yield dict(row)
+        if (idx + 1) % 256 == 0:
+            trim_memory()
+
+
+def _iter_fleurs_targz_examples(lang: str, cfg_name: str) -> Iterator[tuple[np.ndarray, str, str]]:
+    """Stream `google/fleurs` directly from `.tsv` + `.tar.gz` (~10 MB RAM, zero giant Parquet row-groups)."""
+    import tarfile
+
+    from huggingface_hub import hf_hub_download
+
+    for split_name in ("train", "dev", "test"):
+        with tempfile.TemporaryDirectory(prefix=f"fleurs_{lang}_") as tmp_dir:
+            try:
+                tsv_path = Path(
+                    hf_hub_download(
+                        repo_id=FLEURS_REPO,
+                        filename=f"data/{cfg_name}/{split_name}.tsv",
+                        repo_type="dataset",
+                        local_dir=tmp_dir,
+                    )
+                )
+                tar_path = Path(
+                    hf_hub_download(
+                        repo_id=FLEURS_REPO,
+                        filename=f"data/{cfg_name}/audio/{split_name}.tar.gz",
+                        repo_type="dataset",
+                        local_dir=tmp_dir,
+                    )
+                )
+            except Exception:
+                continue
+
+            meta_map: dict[str, tuple[str, str]] = {}
+            with open(tsv_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) < 3:
+                        continue
+                    rec_id = parts[0].strip()
+                    fname = Path(parts[1].strip()).name
+                    text = (parts[2] or (parts[3] if len(parts) > 3 else "")).strip()
+                    if fname and text:
+                        meta_map[fname] = (text, rec_id or fname)
+
+            try:
+                with tarfile.open(str(tar_path), "r|gz") as tf:
+                    for member in tf:
+                        if not member.isfile():
+                            continue
+                        fname = Path(member.name).name
+                        entry = meta_map.get(fname)
+                        if entry is None:
+                            continue
+                        text, spk = entry
+                        fobj = tf.extractfile(member)
+                        if fobj is None:
+                            continue
+                        raw = fobj.read()
+                        try:
+                            wav, sr = sf.read(io.BytesIO(raw), dtype="float32")
+                        except Exception:
+                            continue
+                        if wav.ndim > 1:
+                            wav = wav.mean(axis=1)
+                        yield resample_to_24k(wav, int(sr)), text, f"fleurs_{lang}_{spk}"
+            finally:
+                try:
+                    tar_path.unlink(missing_ok=True)
+                    tsv_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                trim_memory()
+
+
 def iter_tier2_lang_examples(
     lang: str,
     include_indictts: bool = True,
 ) -> Iterator[tuple[np.ndarray, str, str]]:
-    """Yield `(pcm_24k, text, speaker_key)` by streaming open HF datasets for `lang`."""
+    """Yield `(pcm_24k, text, speaker_key)` by low-RAM streaming for `lang`."""
     if lang in CML_TTS_CONFIGS:
         cfg_name = CML_TTS_CONFIGS[lang]
-        ds = _load_hf_stream(CML_TTS_REPO, config_name=cfg_name, split="train")
-        for idx, row in enumerate(ds):
+        cols = ("audio", "transcript", "text", "client_id", "speaker_id")
+        for idx, row in enumerate(_iter_hf_rows(CML_TTS_REPO, config_name=cfg_name, split="train", columns=cols)):
             dec = _decode_hf_audio_field(row.get("audio"))
             if dec is None:
                 continue
@@ -518,29 +789,40 @@ def iter_tier2_lang_examples(
             yield resample_to_24k(wav, sr), text, f"cml_{lang}_{spk}"
         return
 
+    if lang in STUDIO_TTS_SOURCES:
+        repo_id, cfg_name, split_name, text_cols, spk_cols = STUDIO_TTS_SOURCES[lang]
+        cols = ("audio", *text_cols, *spk_cols)
+        for row in _iter_hf_rows(repo_id, config_name=cfg_name, split=split_name, columns=cols):
+            dec = _decode_hf_audio_field(row.get("audio"))
+            if dec is None:
+                continue
+            wav, sr = dec
+            text = ""
+            for tc in text_cols:
+                val = row.get(tc)
+                if val is not None and str(val).strip():
+                    text = str(val).strip()
+                    break
+            if not text:
+                continue
+            spk = "spk0"
+            for sc in spk_cols:
+                val = row.get(sc)
+                if val is not None and str(val).strip():
+                    spk = str(val).strip()
+                    break
+            yield resample_to_24k(wav, sr), text, f"studio_{lang}_{spk}"
+        return
+
     if lang in FLEURS_CONFIGS:
         cfg_name = FLEURS_CONFIGS[lang]
-        for split_name in ("train", "validation", "test"):
-            try:
-                ds = _load_hf_stream(FLEURS_REPO, config_name=cfg_name, split=split_name)
-            except Exception:
-                continue
-            for idx, row in enumerate(ds):
-                dec = _decode_hf_audio_field(row.get("audio"))
-                if dec is None:
-                    continue
-                wav, sr = dec
-                text = str(row.get("transcription") or row.get("raw_transcription") or row.get("text") or "").strip()
-                if not text:
-                    continue
-                spk = str(row.get("id") or f"{split_name}_{idx}").strip()
-                yield resample_to_24k(wav, sr), text, f"fleurs_{lang}_{spk}"
+        yield from _iter_fleurs_targz_examples(lang, cfg_name)
 
         if include_indictts and lang in INDICTTS_REPOS:
             repo = INDICTTS_REPOS[lang]
+            ind_cols = ("audio", "text", "transcript", "gender", "speaker_id", "speaker")
             try:
-                ds_ind = _load_hf_stream(repo, config_name=None, split="train")
-                for idx, row in enumerate(ds_ind):
+                for idx, row in enumerate(_iter_hf_rows(repo, config_name=None, split="train", columns=ind_cols)):
                     dec = _decode_hf_audio_field(row.get("audio"))
                     if dec is None:
                         continue
@@ -569,6 +851,7 @@ def build_lang_shard(
     min_sec: float = 1.5,
     max_sec: float = 12.0,
     seed: int = 42,
+    max_hours_per_speaker: float = 0.0,
 ) -> dict[str, Any]:
     """Stream and build one resumable Tier 2 language shard `<out_dir>/<lang>/`."""
     lang_dir = out_dir / lang
@@ -596,6 +879,7 @@ def build_lang_shard(
         ogg_quality=ogg_quality,
         min_sec=min_sec,
         max_sec=max_sec,
+        max_hours_per_speaker=max_hours_per_speaker,
     )
     try:
         for pcm_24k, text, spk_key in iter_tier2_lang_examples(lang, include_indictts=include_indictts):
@@ -891,6 +1175,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--v04-dir", type=Path, default=Path("/root/tiny_dsp_tts/data/v04_data"))
     ap.add_argument("--globe-out-dir", type=Path, default=Path("/root/tiny_dsp_tts/data/globe_refs_10k"))
     ap.add_argument("--hours-per-lang", type=float, default=6.0)
+    ap.add_argument("--max-hours-per-speaker", type=float, default=0.0, help="Optional per-speaker hour cap (0 = disabled)")
     ap.add_argument("--globe-speakers", type=int, default=10000)
     ap.add_argument("--langs", type=str, default="all", help="'all', 'none', or comma-separated codes")
     ap.add_argument("--build-globe10k", action="store_true", help="Stream and build 10K-speaker GLOBE_V2 bank")
@@ -946,6 +1231,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 min_sec=args.min_sec,
                 max_sec=args.max_sec,
                 seed=args.seed,
+                max_hours_per_speaker=args.max_hours_per_speaker,
             )
 
     if args.build_globe10k:
@@ -965,6 +1251,7 @@ if __name__ == "__main__":
 __all__ = [
     "TIER2_NON_EN_LANGS",
     "CML_TTS_CONFIGS",
+    "STUDIO_TTS_SOURCES",
     "FLEURS_CONFIGS",
     "INDICTTS_REPOS",
     "Tier2ShardWriter",

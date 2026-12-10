@@ -252,7 +252,7 @@ def text_to_universal_ids(
     text: str,
     lang: str = "en",
     vocab: Mapping[str, int] | None = None,
-    use_misaki_for_en: bool = True,
+    use_misaki_for_en: bool = False,
 ) -> list[int]:
     """Convert text in any eSpeak-NG language to v0.8 Universal IPA token IDs.
 
