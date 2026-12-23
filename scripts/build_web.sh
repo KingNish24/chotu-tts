@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Assemble the static web tester into out/web from an ONNX export directory.
 # Usage: scripts/build_web.sh runs/vi/export [chotu_v0_3_stream_int8.onnx]
+# Uses the Vietnamese + English phonemizer from scripts/build_uccharan_web.sh when out/uccharan_web exists.
 # Uses the small runtime from scripts/build_ort_web.sh when out/ort_web exists, else the stock one.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -17,6 +18,7 @@ cp $D/ort.wasm.min.mjs $D/ort-wasm-simd-threaded.{mjs,wasm} $OUT/vendor/ort/
 U=$NPM/node_modules/uccharan
 cp $U/{index.js,packs.js,LICENSE,NOTICE} $OUT/vendor/uccharan/
 cp $U/dist/uccharan_wasm.js $U/dist/uccharan_wasm_bg.wasm $OUT/vendor/uccharan/dist/
+if [ -d out/uccharan_web ]; then cp out/uccharan_web/uccharan_wasm{.js,_bg.wasm} $OUT/vendor/uccharan/dist/; fi
 cp $U/data/{en-us,en-gb,kokoro-en-us}.ucd $OUT/vendor/uccharan/data/
 cp "$EXPORT/vocab.json" $OUT/model/
 [ -z "${WEBGPU:-}" ] || cp "$EXPORT/$MODEL" $OUT/model/model.onnx

@@ -1,0 +1,917 @@
+diff --git a/bindings/wasm/src/lib.rs b/bindings/wasm/src/lib.rs
+index 2496c76..a679130 100644
+--- a/bindings/wasm/src/lib.rs
++++ b/bindings/wasm/src/lib.rs
+@@ -36,13 +36,11 @@ fn options(
+     Ok(opt)
+ }
+ 
+-/// Library version.
+ #[wasm_bindgen]
+ pub fn version() -> String {
+     env!("CARGO_PKG_VERSION").to_string()
+ }
+ 
+-/// Load the data image of a language.
+ #[wasm_bindgen]
+ pub fn load(lang_tag: &str, bytes: Vec<u8>) -> Result<(), JsError> {
+     let l = lang(lang_tag)?;
+@@ -51,22 +49,11 @@ pub fn load(lang_tag: &str, bytes: Vec<u8>) -> Result<(), JsError> {
+         .map_err(|e| JsError::new(&e.to_string()))
+ }
+ 
+-/// Load any `.ucd` pack (for example an optional `wikipron-*` pack).
+-/// Returns the pack's name.
+-#[wasm_bindgen(js_name = loadPack)]
+-pub fn load_pack(bytes: Vec<u8>) -> Result<String, JsError> {
+-    ENGINE
+-        .with(|e| e.borrow().load_pack(bytes))
+-        .map_err(|e| JsError::new(&e))
+-}
+-
+-/// True when the language's data has been loaded.
+ #[wasm_bindgen]
+ pub fn has(lang_tag: &str) -> bool {
+     Lang::parse(lang_tag).is_some_and(|l| ENGINE.with(|e| e.borrow().has(l)))
+ }
+ 
+-/// One string in the given profile.
+ #[wasm_bindgen]
+ pub fn render(
+     text: &str,
+@@ -86,18 +73,6 @@ pub fn render(
+     Ok(ENGINE.with(|e| e.borrow().render(text, &opt, prof, punctuation)))
+ }
+ 
+-/// Load misaki's dictionaries (the text of its gold and silver JSON files)
+-/// for the Kokoro English front end.
+-#[wasm_bindgen(js_name = loadMisaki)]
+-pub fn load_misaki(lang_tag: &str, gold: &str, silver: &str) -> Result<(), JsError> {
+-    let l = lang(lang_tag)?;
+-    ENGINE
+-        .with(|e| e.borrow().load_misaki(l, gold, silver))
+-        .map_err(|e| JsError::new(&e))
+-}
+-
+-/// Load a compiled Kokoro English data file (`kokoro-en-us.ucd` /
+-/// `kokoro-en-gb.ucd`). Returns the language tag it is for.
+ #[wasm_bindgen(js_name = loadKokoro)]
+ pub fn load_kokoro(bytes: Vec<u8>) -> Result<String, JsError> {
+     ENGINE
+@@ -106,71 +81,11 @@ pub fn load_kokoro(bytes: Vec<u8>) -> Result<String, JsError> {
+         .map_err(|e| JsError::new(&e))
+ }
+ 
+-/// True when misaki's dictionaries are loaded for the language.
+ #[wasm_bindgen(js_name = hasMisaki)]
+ pub fn has_misaki(lang_tag: &str) -> bool {
+     Lang::parse(lang_tag).is_some_and(|l| ENGINE.with(|e| e.borrow().has_misaki(l)))
+ }
+ 
+-/// Piper-shaped sentence strings.
+-#[wasm_bindgen]
+-pub fn sentences(
+-    text: &str,
+-    lang_tag: &str,
+-    normalize: &str,
+-    improved: bool,
+-    hinglish: bool,
+-) -> Result<Vec<String>, JsError> {
+-    let opt = options(lang_tag, normalize, improved, hinglish)?;
+-    Ok(ENGINE.with(|e| profile::piper_sentences(&e.borrow().analyze(text, &opt))))
+-}
+-
+-/// Kokoro input ids for a token string.
+-#[wasm_bindgen(js_name = kokoroIds)]
+-pub fn kokoro_ids(tokens: &str) -> Vec<i32> {
+-    profile::kokoro_ids(tokens)
+-        .into_iter()
+-        .map(|x| x as i32)
+-        .collect()
+-}
+-
+-/// Kitten TTS 0.8 input ids for a phoneme string.
+-#[wasm_bindgen(js_name = kittenIds)]
+-pub fn kitten_ids(phonemes: &str) -> Vec<i32> {
+-    profile::kitten_ids(phonemes)
+-        .into_iter()
+-        .map(|x| x as i32)
+-        .collect()
+-}
+-
+-/// Matcha-TTS input ids for a phoneme string.
+-#[wasm_bindgen(js_name = matchaIds)]
+-pub fn matcha_ids(phonemes: &str) -> Vec<i32> {
+-    profile::matcha_ids(phonemes)
+-        .into_iter()
+-        .map(|x| x as i32)
+-        .collect()
+-}
+-
+-// ---------------------------------------------------------------------------
+-// Normalise-only mode and pronunciation word lists.
+-
+-fn parse_lists(
+-    lists: &[String],
+-) -> Result<Vec<std::sync::Arc<uccharan::wordlist::WordList>>, JsError> {
+-    lists
+-        .iter()
+-        .enumerate()
+-        .map(|(i, t)| {
+-            uccharan::wordlist::WordList::parse_any(t)
+-                .map(std::sync::Arc::new)
+-                .map_err(|e| JsError::new(&format!("wordlists[{i}]: {e}")))
+-        })
+-        .collect()
+-}
+-
+-/// Spoken form with spans, as JSON; options as JSON (word lists as text
+-/// in its `wordlists` member).
+ #[wasm_bindgen(js_name = normalizeJson)]
+ pub fn normalize_json(text: &str, lang_tag: &str, options: &str) -> Result<String, JsError> {
+     let l = lang(lang_tag)?;
+@@ -179,130 +94,3 @@ pub fn normalize_json(text: &str, lang_tag: &str, options: &str) -> Result<Strin
+         .map_err(|e| JsError::new(&e))
+ }
+ 
+-/// Romanised text into the script of the language, with spans, as JSON;
+-/// options as JSON (`english`, `alternatives`, `context`).
+-#[wasm_bindgen(js_name = transliterateJson)]
+-pub fn transliterate_json(text: &str, lang_tag: &str, options: &str) -> Result<String, JsError> {
+-    let l = lang(lang_tag)?;
+-    ENGINE
+-        .with(|e| uccharan::translit::transliterate_json(&e.borrow(), text, l, options))
+-        .map_err(|e| JsError::new(&e))
+-}
+-
+-/// True when the transliteration pack of the language is loaded.
+-#[wasm_bindgen(js_name = hasTranslit)]
+-pub fn has_translit(lang_tag: &str) -> bool {
+-    Lang::parse(lang_tag).is_some_and(|l| ENGINE.with(|e| e.borrow().has_translit(l)))
+-}
+-
+-/// `render` with word lists (TSV, PLS or JSON texts) applied.
+-#[wasm_bindgen(js_name = renderWordlists)]
+-pub fn render_wordlists(
+-    text: &str,
+-    lang_tag: &str,
+-    profile_name: &str,
+-    normalize: &str,
+-    improved: bool,
+-    hinglish: bool,
+-    punctuation: bool,
+-    flags: bool,
+-    lists: Vec<String>,
+-) -> Result<String, JsError> {
+-    let mut opt = options(lang_tag, normalize, improved, hinglish)?;
+-    opt.keep_language_flags = flags;
+-    let prof = Profile::parse(profile_name)
+-        .ok_or_else(|| JsError::new(&format!("unknown profile \"{profile_name}\"")))?;
+-    let lists = parse_lists(&lists)?;
+-    Ok(ENGINE.with(|e| {
+-        uccharan::normalize_api::render_with_wordlists(
+-            &e.borrow(),
+-            text,
+-            &opt,
+-            prof,
+-            punctuation,
+-            &lists,
+-        )
+-    }))
+-}
+-
+-/// Respell IPA for a text voice: JSON `{"text","readback","distance"}`, or
+-/// an empty string when the language has no writer.
+-#[wasm_bindgen]
+-pub fn respell(ipa: &str, lang_tag: &str, source: &str, style: &str) -> Result<String, JsError> {
+-    let l = lang(lang_tag)?;
+-    let st = uccharan::respell::Style::parse(style)
+-        .ok_or_else(|| JsError::new(&format!("unknown respell style \"{style}\"")))?;
+-    let r =
+-        ENGINE.with(|e| uccharan::respell::respell(&e.borrow(), ipa, Lang::parse(source), l, st));
+-    Ok(r.map_or_else(String::new, |r| {
+-        let mut o = String::from("{\"text\":");
+-        uccharan::minijson::push_str(&mut o, &r.text);
+-        o.push_str(",\"readback\":");
+-        uccharan::minijson::push_str(&mut o, &r.readback);
+-        o.push_str(&format!(",\"distance\":{}}}", r.distance));
+-        o
+-    }))
+-}
+-
+-/// Convert a word list (TSV, PLS or JSON text) to `tsv`, `json` or `pls`
+-/// (`lang` picks the PLS language; empty for entries of any language).
+-#[wasm_bindgen(js_name = convertWordlist)]
+-pub fn convert_wordlist(text: &str, to: &str, lang_tag: &str) -> Result<String, JsError> {
+-    let w =
+-        uccharan::wordlist::WordList::parse_any(text).map_err(|e| JsError::new(&e.to_string()))?;
+-    match to {
+-        "tsv" => Ok(w.to_tsv()),
+-        "json" => Ok(w.to_json()),
+-        "pls" => Ok(w.to_pls(Lang::parse(lang_tag))),
+-        other => Err(JsError::new(&format!(
+-            "unknown word-list format \"{other}\""
+-        ))),
+-    }
+-}
+-
+-// ---------------------------------------------------------------------------
+-// Sound-alike matching.
+-
+-/// A vocabulary prepared for sound-alike matching: a word list (TSV, PLS
+-/// or JSON), a JSON array of terms, or one term per line; `options` is a
+-/// JSON object (`langs`) or empty.
+-#[wasm_bindgen]
+-pub struct SoundIndex {
+-    inner: uccharan::soundalike::SoundIndex,
+-}
+-
+-#[wasm_bindgen]
+-impl SoundIndex {
+-    /// Build the index.
+-    #[wasm_bindgen(constructor)]
+-    pub fn new(vocabulary: &str, options: &str) -> Result<SoundIndex, JsError> {
+-        ENGINE
+-            .with(|e| uccharan::soundalike::SoundIndex::from_text(&e.borrow(), vocabulary, options))
+-            .map(|inner| SoundIndex { inner })
+-            .map_err(|e| JsError::new(&e))
+-    }
+-
+-    /// Number of terms.
+-    #[wasm_bindgen(getter)]
+-    pub fn length(&self) -> usize {
+-        self.inner.len()
+-    }
+-
+-    /// Candidates as JSON; options as JSON.
+-    #[wasm_bindgen(js_name = findJson)]
+-    pub fn find_json(&self, text: &str, lang_tag: &str, options: &str) -> Result<String, JsError> {
+-        let l = lang(lang_tag)?;
+-        ENGINE
+-            .with(|e| self.inner.find_json(&e.borrow(), text, l, options))
+-            .map_err(|e| JsError::new(&e))
+-    }
+-
+-    /// The corrected text with its changes, as JSON; options as JSON.
+-    #[wasm_bindgen(js_name = applyJson)]
+-    pub fn apply_json(&self, text: &str, lang_tag: &str, options: &str) -> Result<String, JsError> {
+-        let l = lang(lang_tag)?;
+-        ENGINE
+-            .with(|e| self.inner.apply_json(&e.borrow(), text, l, options))
+-            .map_err(|e| JsError::new(&e))
+-    }
+-}
+diff --git a/crates/uccharan/src/bho.rs b/crates/uccharan/src/bho.rs
+index 5a82894..82d6ba9 100644
+--- a/crates/uccharan/src/bho.rs
++++ b/crates/uccharan/src/bho.rs
+@@ -864,8 +864,8 @@ fn mai_moves(w: &str, cs: &[char]) -> bool {
+ /// Improved reading of one Devanagari word.
+ pub fn word(hi: &Hindi<'_>, w: &str, lang: Lang) -> String {
+     match lang {
+-        Lang::Mag => magahi(hi, w),
+-        Lang::Mai => maithili(hi, w),
++        Lang::Mag if false => magahi(hi, w),
++        Lang::Mai if false => maithili(hi, w),
+         // Bhojpuri has one sibilant: श and ष are said s (Grierson,
+         // "Bihari", Encyclopaedia Britannica 1911: "the sibilants ś and s
+         // are both pronounced as a dental s"; Bhojpuri writers spell देस,
+@@ -1064,8 +1064,8 @@ const DIGITS_MAI: &[(&str, &str)] = &[
+ /// written.
+ pub fn adapt_numbers(items: &mut [Item], lang: Lang) {
+     let table = match lang {
+-        Lang::Mai => NUMBERS_MAI,
+-        Lang::Mag => NUMBERS_MAG,
++        Lang::Mai if false => NUMBERS_MAI,
++        Lang::Mag if false => NUMBERS_MAG,
+         _ => NUMBERS_BHO,
+     };
+     let digits: &[(&str, &str)] = if lang == Lang::Mai { DIGITS_MAI } else { &[] };
+@@ -1097,8 +1097,8 @@ pub fn span(
+         return out;
+     }
+     let unstressed = match lang {
+-        Lang::Mai => UNSTRESSED_MAI,
+-        Lang::Mag => UNSTRESSED_MAG,
++        Lang::Mai if false => UNSTRESSED_MAI,
++        Lang::Mag if false => UNSTRESSED_MAG,
+         _ => UNSTRESSED_BHO,
+     };
+     for (w, it) in out.iter_mut().zip(items) {
+diff --git a/crates/uccharan/src/cyr.rs b/crates/uccharan/src/cyr.rs
+index a4600ed..df9e0ec 100644
+--- a/crates/uccharan/src/cyr.rs
++++ b/crates/uccharan/src/cyr.rs
+@@ -153,67 +153,16 @@ pub fn mark_name(
+     list: &StressList,
+     pack: Option<&Data>,
+ ) -> String {
+-    let w: String = word
+-        .to_lowercase()
+-        .replace(['’', 'ʼ', '`', '´'], "'")
+-        .replace(GRAVE, "");
+-    if w.contains(ACUTE) {
+-        return w;
+-    }
+-    if capital {
+-        if let Some(s) = list.words.get(&format!("^{w}")) {
+-            return s.clone();
+-        }
+-    }
+-    if let Some(s) = list.words.get(&w) {
+-        return s.clone();
+-    }
+-    // Hyphenated words: the whole spelling, else each part.
+-    if w.contains('-') {
+-        if let Some(s) = from_pack(kind, &w, pack) {
+-            return s;
+-        }
+-        return w
+-            .split('-')
+-            .map(|p| {
+-                if p.is_empty() {
+-                    String::new()
+-                } else {
+-                    mark(kind, p, list, pack)
+-                }
+-            })
+-            .collect::<Vec<_>>()
+-            .join("-");
+-    }
+-    let n = w.chars().filter(|&c| kind.is_vowel(c)).count();
+-    if n <= 1 || (kind == Kind::Ru && w.contains('ё')) {
+-        return w;
+-    }
+-    if let Some(s) = from_pack(kind, &w, pack) {
+-        return s;
+-    }
+-    fallback(kind, &w, n, list)
++    let _ = (kind, capital, list, pack);
++    word.to_string()
+ }
+ 
+ /// `w` with its second vowel from the end marked (the first of a word of
+ /// two), as the reference's Ukrainian voice stresses the words it does not
+ /// list (`compat-stress = penult`).
+ pub fn mark_penult(kind: Kind, word: &str) -> String {
+-    let w = word.to_lowercase().replace(['’', 'ʼ'], "'");
+-    if w.contains(ACUTE) {
+-        return w;
+-    }
+-    w.split('-')
+-        .map(|p| {
+-            let n = p.chars().filter(|&c| kind.is_vowel(c)).count();
+-            if n <= 1 {
+-                p.to_string()
+-            } else {
+-                apply_code(kind, p, n - 1, &[])
+-            }
+-        })
+-        .collect::<Vec<_>>()
+-        .join("-")
++    let _ = kind;
++    word.to_string()
+ }
+ 
+ /// The pack's reading of `w`, if the pack lists it.
+@@ -1057,24 +1006,8 @@ fn cons_str(kind: Kind, c: Cons, soft: bool, style: Style) -> &'static str {
+ /// Read a word whose stress is marked (see [`mark`]). A word written with
+ /// `°` first is read without stress (a clitic).
+ pub fn read(kind: Kind, marked: &str, style: Style) -> String {
+-    let compat = style == Style::Compat;
+-    let (mut ls, clitic) = letters(kind, marked);
+-    // The reference voice says -ться with a secondary stress on its vowel.
+-    let tsya = compat && kind == Kind::Ru && word_of(&ls).ends_with("ться");
+-    match kind {
+-        Kind::Ru => ru_clusters(&mut ls, compat),
+-        Kind::Uk => uk_clusters(&mut ls, compat),
+-    }
+-    let mut segs = segments(kind, &ls);
+-    voicing(kind, &mut segs, compat);
+-    if kind == Kind::Ru {
+-        ru_soft_clusters(&mut segs, compat);
+-    }
+-    let out = render(kind, &segs, style, clitic);
+-    match out.strip_suffix("tsʌ") {
+-        Some(head) if tsya => format!("{head}tsˌʌ"),
+-        _ => out,
+-    }
++    let _ = (kind, style);
++    marked.to_string()
+ }
+ 
+ /// True when the segment is a consonant other than j.
+diff --git a/crates/uccharan/src/lib.rs b/crates/uccharan/src/lib.rs
+index 4b34e88..f924c36 100644
+--- a/crates/uccharan/src/lib.rs
++++ b/crates/uccharan/src/lib.rs
+@@ -76,7 +76,7 @@ pub use text::Terminator;
+ macro_rules! languages {
+     ($( $(#[$doc:meta])* $v:ident $tag:literal [$($alias:literal),*] $script:expr, $file:expr; )*) => {
+         /// Languages (and accents) with a front end.
+-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++        #[derive(Clone, Copy, Debug, Eq, Hash)]
+         pub enum Lang {
+             $( $(#[$doc])* $v, )*
+         }
+@@ -92,7 +92,7 @@ macro_rules! languages {
+             pub fn parse(s: &str) -> Option<Lang> {
+                 let s = s.to_ascii_lowercase().replace('_', "-");
+                 match s.as_str() {
+-                    $( $tag $(| $alias)* => Some(Lang::$v), )*
++                    $( $tag $(| $alias)* => Some(Lang::$v).filter(|l| l.kept()), )*
+                     _ => None,
+                 }
+             }
+@@ -108,7 +108,7 @@ macro_rules! languages {
+             }
+ 
+             fn file(self) -> Option<&'static str> {
+-                match self { $( Lang::$v => $file, )* }
++                match self { $( Lang::$v => if const { Lang::$v.kept() } { $file } else { None }, )* }
+             }
+         }
+     };
+@@ -286,7 +286,22 @@ languages! {
+     Sl "sl" ["slv", "sl-si", "slovenian", "slovene"] Latin, Some(include_str!("../lang/sl.lang"));
+ }
+ 
++// Reduced build: only Vietnamese and English exist. Comparisons with any other
++// language are constant `false`, so the optimiser drops their front ends.
++impl PartialEq for Lang {
++    #[inline(always)]
++    fn eq(&self, other: &Lang) -> bool {
++        self.kept() && other.kept() && *self as u8 == *other as u8
++    }
++}
++
+ impl Lang {
++    /// True for the languages of this reduced build.
++    #[inline(always)]
++    pub const fn kept(self) -> bool {
++        matches!(self, Lang::EnUs | Lang::EnGb | Lang::Vi | Lang::ViSouth | Lang::El)
++    }
++
+     /// The error message for a language tag that [`Lang::parse`] does not
+     /// know, listing every supported tag.
+     pub fn unknown_message(tag: &str) -> String {
+@@ -302,14 +317,14 @@ impl Lang {
+     /// True for Hindi and the languages read with the Hindi front end
+     /// (Bhojpuri, Maithili).
+     pub fn hindi_like(self) -> bool {
+-        matches!(self, Lang::Hi | Lang::Bho | Lang::Mai | Lang::Mag)
++        matches!(self, Lang::Hi | Lang::Bho | Lang::Mai | Lang::Mag if false)
+     }
+ 
+     /// Languages with a language file of their own that espeak-ng has no
+     /// voice for: compatible mode is the reference's Hindi reading
+     /// (Sanskrit, Dogri, Bodo).
+     pub fn hindi_voice(self) -> bool {
+-        matches!(self, Lang::Sa | Lang::Doi | Lang::Brx)
++        matches!(self, Lang::Sa | Lang::Doi | Lang::Brx if false)
+     }
+ 
+     /// Languages whose script espeak-ng cannot read at all (Santali in Ol
+@@ -324,13 +339,13 @@ impl Lang {
+     /// before their consonant out of order, no tones from the spelling) and
+     /// no open voice was trained on its phonemes.
+     pub fn no_reference(self) -> bool {
+-        matches!(self, Lang::Sat | Lang::Mni | Lang::Ks | Lang::Tl | Lang::Th)
++        matches!(self, Lang::Sat | Lang::Mni | Lang::Ks | Lang::Tl | Lang::Th if false)
+     }
+ 
+     /// Serbian, Croatian and Bosnian: one set of rules (`lang/sh.lang`),
+     /// Cyrillic read as the Latin spelling (see [`sh`]).
+     pub fn serbo_croatian(self) -> bool {
+-        matches!(self, Lang::Sr | Lang::Hr | Lang::Bs)
++        matches!(self, Lang::Sr | Lang::Hr | Lang::Bs if false)
+     }
+ 
+     /// Languages typed in Latin letters with the habits of romanised Hindi:
+@@ -356,24 +371,15 @@ impl Lang {
+     pub fn for_script(s: text::Script) -> Option<Lang> {
+         match s {
+             Latin => Some(Lang::EnUs),
+-            Devanagari => Some(Lang::Hi),
+-            _ => Lang::ALL.into_iter().find(|l| l.script() == s),
++            Greek => Some(Lang::El),
++            _ => None,
+         }
+     }
+ 
+     /// The data-driven description of a language, for languages built on the
+     /// shared engines (`None` for English and Hindi).
+     pub fn indic(self) -> Option<&'static indic::Indic> {
+-        use std::sync::OnceLock;
+-        static CELLS: [OnceLock<indic::Indic>; LANGS] = [const { OnceLock::new() }; LANGS];
+-        if self.alphabetic() {
+-            return None;
+-        }
+-        let text = self.file()?;
+-        Some(CELLS[self.index()].get_or_init(|| {
+-            indic::Indic::from_text(text)
+-                .unwrap_or_else(|e| panic!("lang/{}.lang: {e}", self.tag()))
+-        }))
++        None
+     }
+ 
+     /// True for languages written in an alphabet (Latin, Greek, Cyrillic or
+@@ -417,7 +423,6 @@ impl Lang {
+     /// Swiss French after French, Southern Vietnamese after Vietnamese).
+     fn base_file(self) -> Option<&'static str> {
+         match self {
+-            Lang::FrBe | Lang::FrCh => Lang::Fr.file(),
+             Lang::ViSouth => Lang::Vi.file(),
+             _ => None,
+         }
+@@ -638,7 +643,7 @@ impl Phonemizer {
+         // Belgian and Swiss French with the French word table.
+         if lang.hindi_like() {
+             Lang::Hi
+-        } else if matches!(lang, Lang::FrBe | Lang::FrCh) {
++        } else if matches!(lang, Lang::FrBe | Lang::FrCh if false) {
+             Lang::Fr
+         } else {
+             lang
+@@ -751,7 +756,7 @@ impl Phonemizer {
+     pub fn has(&self, lang: Lang) -> bool {
+         let l = Self::data_lang(lang);
+         self.data[l.index()].get().is_some()
+-            || ((lang.file().is_some() || matches!(lang, Lang::Ar | Lang::Ko))
++            || ((lang.file().is_some() || matches!(lang, Lang::Ar | Lang::Ko if false))
+                 && packs::pack(l.tag()).is_none())
+     }
+ 
+@@ -1014,7 +1019,7 @@ impl Phonemizer {
+         // Mandarin and Cantonese: numbers in characters, Chinese punctuation as clause
+         // signs, words of other scripts set apart.
+         let owned_mandarin;
+-        let text = if matches!(opt.lang, Lang::Cmn | Lang::Yue) {
++        let text = if matches!(opt.lang, Lang::Cmn | Lang::Yue if false) {
+             owned_mandarin = zh::prepare(text, compat, opt.normalize, opt.lang == Lang::Yue);
+             owned_mandarin.as_str()
+         } else {
+@@ -1173,7 +1178,7 @@ impl Phonemizer {
+                     skip -= 1;
+                     continue;
+                 }
+-                if matches!(opt.lang, Lang::Cmn | Lang::Yue) {
++                if matches!(opt.lang, Lang::Cmn | Lang::Yue if false) {
+                     if chunk.text.chars().any(zh::is_han) {
+                         // A number word of the reference voice is marked
+                         // by zh::prepare.
+@@ -1395,7 +1400,7 @@ impl Phonemizer {
+                     continue;
+                 }
+                 let generic = if (compat && opt.lang.hindi_voice())
+-                    || matches!(opt.lang, Lang::Ar | Lang::He)
++                    || matches!(opt.lang, Lang::Ar | Lang::He if false)
+                 {
+                     None
+                 } else {
+@@ -1488,7 +1493,7 @@ impl Phonemizer {
+                 } else {
+                     let nl = if opt.lang.hindi_like() || opt.lang.hindi_voice() {
+                         Lang::Hi
+-                    } else if matches!(opt.lang, Lang::Ar | Lang::He) {
++                    } else if matches!(opt.lang, Lang::Ar | Lang::He if false) {
+                         // Latin words and symbols inside Arabic or Hebrew text.
+                         opt.embedded_english
+                     } else {
+@@ -1496,7 +1501,7 @@ impl Phonemizer {
+                     };
+                     let start = items.len();
+                     items.extend(norm::expand_with(chunk, nl, opt.normalize, !compat));
+-                    if !compat && matches!(opt.lang, Lang::Bho | Lang::Mai | Lang::Mag) {
++                    if !compat && matches!(opt.lang, Lang::Bho | Lang::Mai | Lang::Mag if false) {
+                         bho::adapt_numbers(&mut items[start..], opt.lang);
+                     }
+                 }
+@@ -1685,21 +1690,21 @@ impl Phonemizer {
+             let last = j == n;
+             let span = &items[i..j];
+             match lang {
+-                Lang::Hi => out.extend(hi.span(span, last, compat)),
+-                Lang::Ar => out.extend(ar::span(span, last, compat, lang)),
+-                Lang::Cmn | Lang::Yue => {
++                Lang::Hi if false => out.extend(hi.span(span, last, compat)),
++                Lang::Ar if false => out.extend(ar::span(span, last, compat, lang)),
++                Lang::Cmn | Lang::Yue if false => {
+                     self.want(lang, false);
+                     let d = self.data[lang.index()].get();
+                     out.extend(zh::span(span, last, compat, d, lang));
+                 }
+-                Lang::He => out.extend(he::span(
++                Lang::He if false => out.extend(he::span(
+                     span,
+                     last,
+                     compat,
+                     lang,
+                     self.data[Lang::He.index()].get(),
+                 )),
+-                Lang::Bho | Lang::Mai | Lang::Mag => {
++                Lang::Bho | Lang::Mai | Lang::Mag if false => {
+                     out.extend(bho::span(&hi, span, last, compat, lang))
+                 }
+                 l if compat && l.hindi_voice() => {
+@@ -1710,8 +1715,8 @@ impl Phonemizer {
+                     let t = self.data[Self::data_lang(l).index()].get();
+                     out.extend(l.latin().unwrap().span(span, last, compat, l, t));
+                 }
+-                Lang::Ko => out.extend(ko::span(span, i == 0, compat)),
+-                Lang::Th => {
++                Lang::Ko if false => out.extend(ko::span(span, i == 0, compat)),
++                Lang::Th if false => {
+                     self.want(Lang::Th, false);
+                     out.extend(th::span(span, self.data[Lang::Th.index()].get()));
+                 }
+diff --git a/crates/uccharan/src/norm.rs b/crates/uccharan/src/norm.rs
+index cc94e28..c4a234c 100644
+--- a/crates/uccharan/src/norm.rs
++++ b/crates/uccharan/src/norm.rs
+@@ -627,8 +627,8 @@ pub fn join_currency(chunks: &[Chunk]) -> Vec<Chunk> {
+ /// (improved mode), which have no currency words, rather than in Hindi.
+ pub fn signs_after_amount(lang: Lang, own_numbers: bool) -> &'static [&'static str] {
+     match lang {
+-        Lang::Fa => &["﷼", "$", "€"],
+-        Lang::Ko => &["₩", "$", "€", "£", "¥"],
++        Lang::Fa if false => &["﷼", "$", "€"],
++        Lang::Ko if false => &["₩", "$", "€", "£", "¥"],
+         l if l.hindi_like() || (l.hindi_voice() && !own_numbers) => &["$", "£", "€", "₹"],
+         _ => &[],
+     }
+@@ -1369,7 +1369,7 @@ fn special(cx: &mut Ctx, s: &str, lower: &str) -> bool {
+             let y = if y < 100 { 2000 + y } else { y };
+             if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                 match cx.lang {
+-                    Lang::Hi => {
++                    Lang::Hi if false => {
+                         cx.hi_cardinal(d);
+                         cx.w(HI_MONTHS[m as usize - 1]);
+                         cx.hi_cardinal(y);
+diff --git a/crates/uccharan/src/normalize_api.rs b/crates/uccharan/src/normalize_api.rs
+index f5d457a..b39cd4e 100644
+--- a/crates/uccharan/src/normalize_api.rs
++++ b/crates/uccharan/src/normalize_api.rs
+@@ -262,7 +262,7 @@ pub fn normalize(ph: &Phonemizer, text: &str, lang: Lang, opt: &NormOptions) ->
+     let mut pos = 0;
+     for h in &hits {
+         if h.start > pos {
+-            if matches!(lang, Lang::Cmn | Lang::Yue) {
++            if matches!(lang, Lang::Cmn | Lang::Yue if false) {
+                 zh_segment(text, pos..h.start, lang, opt, &mut pieces, &mut breaks);
+             } else {
+                 cx.segment(text, pos..h.start, &mut pieces, &mut breaks);
+@@ -281,7 +281,7 @@ pub fn normalize(ph: &Phonemizer, text: &str, lang: Lang, opt: &NormOptions) ->
+         pos = h.end;
+     }
+     if pos < text.len() || text.is_empty() {
+-        if matches!(lang, Lang::Cmn | Lang::Yue) {
++        if matches!(lang, Lang::Cmn | Lang::Yue if false) {
+             zh_segment(text, pos..text.len(), lang, opt, &mut pieces, &mut breaks);
+         } else {
+             cx.segment(text, pos..text.len(), &mut pieces, &mut breaks);
+@@ -639,7 +639,7 @@ fn indian(l: Lang) -> bool {
+                 | Lang::Pa
+                 | Lang::Sat
+                 | Lang::Mni
+-                | Lang::Ks
++                | Lang::Ks if false
+         )
+ }
+ 
+@@ -1295,7 +1295,7 @@ impl Cx<'_> {
+         }
+         // "iPhone15" in Arabic or Hebrew text: the letters as written, the
+         // digits in the language.
+-        if matches!(l, Lang::Ar | Lang::He) {
++        if matches!(l, Lang::Ar | Lang::He if false) {
+             if let Some(runs) = crate::norm::latin_digit_runs(&c.text) {
+                 let mut items = Vec::new();
+                 for (digits, r) in runs {
+@@ -1364,7 +1364,7 @@ impl Cx<'_> {
+         // the reference does) and in their own words in improved mode.
+         if l.hindi_like() || (l.hindi_voice() && !improved) || l.indic().is_none() {
+             let mut items = crate::norm::expand_with(c, Lang::Hi, Normalize::Natural, improved);
+-            if matches!(l, Lang::Bho | Lang::Mai | Lang::Mag) {
++            if matches!(l, Lang::Bho | Lang::Mai | Lang::Mag if false) {
+                 crate::bho::adapt_numbers(&mut items, l);
+             }
+             return items;
+@@ -1820,20 +1820,20 @@ fn indian_grouping(a: &str) -> bool {
+ 
+ pub(crate) fn rupee_word(l: Lang) -> Option<&'static str> {
+     Some(match l {
+-        Lang::Mr | Lang::Kok => "रुपये",
+-        Lang::Ne => "रुपैयाँ",
+-        Lang::Bn => "টাকা",
+-        Lang::As => "টকা",
+-        Lang::Gu => "રૂપિયા",
+-        Lang::Pa => "ਰੁਪਏ",
+-        Lang::Or => "ଟଙ୍କା",
+-        Lang::Te => "రూపాయలు",
+-        Lang::Kn => "ರೂಪಾಯಿ",
+-        Lang::Ta => "ரூபாய்",
+-        Lang::Ml => "രൂപ",
+-        Lang::Si => "රුපියල්",
+-        Lang::Ur => "روپے",
+-        Lang::Sd => "رپيا",
++        Lang::Mr | Lang::Kok if false => "रुपये",
++        Lang::Ne if false => "रुपैयाँ",
++        Lang::Bn if false => "টাকা",
++        Lang::As if false => "টকা",
++        Lang::Gu if false => "રૂપિયા",
++        Lang::Pa if false => "ਰੁਪਏ",
++        Lang::Or if false => "ଟଙ୍କା",
++        Lang::Te if false => "రూపాయలు",
++        Lang::Kn if false => "ರೂಪಾಯಿ",
++        Lang::Ta if false => "ரூபாய்",
++        Lang::Ml if false => "രൂപ",
++        Lang::Si if false => "රුපියල්",
++        Lang::Ur if false => "روپے",
++        Lang::Sd if false => "رپيا",
+         _ => return None,
+     })
+ }
+diff --git a/crates/uccharan/src/rbnf.rs b/crates/uccharan/src/rbnf.rs
+index 06cbbad..668fe04 100644
+--- a/crates/uccharan/src/rbnf.rs
++++ b/crates/uccharan/src/rbnf.rs
+@@ -48,43 +48,8 @@ pub struct Rbnf {
+ 
+ /// The ordinal rule file of a language, when it has one.
+ pub fn ordinal_rules_for(tag: &str) -> Option<&'static str> {
+-    Some(match tag {
+-        "brx" => include_str!("../lang/numbers/ord-brx.txt"),
+-        "ca" => include_str!("../lang/numbers/ord-ca.txt"),
+-        "cs" => include_str!("../lang/numbers/ord-cs.txt"),
+-        "da" => include_str!("../lang/numbers/ord-da.txt"),
+-        "de" => include_str!("../lang/numbers/ord-de.txt"),
+-        "doi" => include_str!("../lang/numbers/ord-doi.txt"),
+-        "el" => include_str!("../lang/numbers/ord-el.txt"),
+-        "es" => include_str!("../lang/numbers/ord-es.txt"),
+-        "fi" => include_str!("../lang/numbers/ord-fi.txt"),
+-        "fr" | "fr-be" | "fr-ch" => include_str!("../lang/numbers/ord-fr.txt"),
+-        "hu" => include_str!("../lang/numbers/ord-hu.txt"),
+-        "it" => include_str!("../lang/numbers/ord-it.txt"),
+-        "nb" => include_str!("../lang/numbers/ord-nb.txt"),
+-        "nl" => include_str!("../lang/numbers/ord-nl.txt"),
+-        "pl" => include_str!("../lang/numbers/ord-pl.txt"),
+-        "ru" => include_str!("../lang/numbers/ord-ru.txt"),
+-        "uk" => include_str!("../lang/numbers/ord-uk.txt"),
+-        "lv" => include_str!("../lang/numbers/ord-lv.txt"),
+-        "lt" => include_str!("../lang/numbers/ord-lt.txt"),
+-        "et" => include_str!("../lang/numbers/ord-et.txt"),
+-        "is" => include_str!("../lang/numbers/ord-is.txt"),
+-        "pt" | "pt-br" => include_str!("../lang/numbers/ord-pt.txt"),
+-        "ro" => include_str!("../lang/numbers/ord-ro.txt"),
+-        "sr" => SR,
+-        "hr" => HR,
+-        "bs" => BS,
+-        "sk" => SK,
+-        "sl" => SL,
+-        "sv" => include_str!("../lang/numbers/ord-sv.txt"),
+-        "cy" => include_str!("../lang/numbers/ord-cy.txt"),
+-        "ka" => include_str!("../lang/numbers/ord-ka.txt"),
+-        "kk" => include_str!("../lang/numbers/ord-kk.txt"),
+-        "lb" => include_str!("../lang/numbers/ord-lb.txt"),
+-        "tr" => include_str!("../lang/numbers/ord-tr.txt"),
+-        _ => return None,
+-    })
++    let _ = tag;
++    None
+ }
+ 
+ /// Serbian, Croatian, Bosnian and Slovak: one CLDR file holds the cardinal and the ordinal rule sets (it
+@@ -97,36 +62,11 @@ const SL: &str = include_str!("../lang/numbers/ord-sl.txt");
+ 
+ /// The rule file of a language, when it has one.
+ pub fn rules_for(tag: &str) -> Option<&'static str> {
+-    Some(match tag {
+-        "sr" => SR,
+-        "hr" => HR,
+-        "bs" => BS,
+-        "sk" => SK,
+-        "sl" => SL,
+-        "bn" => include_str!("../lang/numbers/bn.txt"),
+-        "fa" => include_str!("../lang/numbers/fa.txt"),
+-        "gu" => include_str!("../lang/numbers/gu.txt"),
+-        "kn" => include_str!("../lang/numbers/kn.txt"),
+-        "kok" => include_str!("../lang/numbers/kok.txt"),
+-        "ml" => include_str!("../lang/numbers/ml.txt"),
+-        "mr" => include_str!("../lang/numbers/mr.txt"),
+-        "ne" => include_str!("../lang/numbers/ne.txt"),
+-        "or" => include_str!("../lang/numbers/or.txt"),
+-        "pa" => include_str!("../lang/numbers/pa.txt"),
+-        "si" => include_str!("../lang/numbers/si.txt"),
+-        "ta" => include_str!("../lang/numbers/ta.txt"),
+-        "te" => include_str!("../lang/numbers/te.txt"),
+-        "ur" => include_str!("../lang/numbers/ur.txt"),
+-        "vi" => include_str!("../lang/numbers/vi.txt"),
+-        "cy" => include_str!("../lang/numbers/cy.txt"),
+-        "lb" => include_str!("../lang/numbers/lb.txt"),
+-        "lv" => include_str!("../lang/numbers/lv.txt"),
+-        "lt" => include_str!("../lang/numbers/lt.txt"),
+-        "et" => include_str!("../lang/numbers/et.txt"),
+-        "is" => include_str!("../lang/numbers/is.txt"),
+-        "vi-vn-x-south" => include_str!("../lang/numbers/vi-south.txt"),
+-        _ => return None,
+-    })
++    match tag {
++        "vi" => Some(include_str!("../lang/numbers/vi.txt")),
++        "vi-vn-x-south" => Some(include_str!("../lang/numbers/vi-south.txt")),
++        _ => None,
++    }
+ }
+ 
+ impl Rbnf {
+diff --git a/crates/uccharan/src/respell.rs b/crates/uccharan/src/respell.rs
+index 277d26d..11a35da 100644
+--- a/crates/uccharan/src/respell.rs
++++ b/crates/uccharan/src/respell.rs
+@@ -813,49 +813,8 @@ pub fn respell(
+     lang: Lang,
+     style: Style,
+ ) -> Option<Respelling> {
+-    let ps = phones(ipa);
+-    if ps.is_empty() {
+-        return None;
+-    }
+-    let indic_source = source.is_some_and(|s| !s.is_english());
+-    if lang.is_english() || matches!(style, Style::LatinHyphen | Style::LatinPlain) {
+-        let w = Latin {
+-            ps: &ps,
+-            hyphen: style == Style::LatinHyphen,
+-        };
+-        let read_lang = if lang.is_english() { lang } else { Lang::EnUs };
+-        return Some(search(read_lang, &w, ipa, |t| {
+-            let r = if style == Style::LatinHyphen {
+-                t.replace('-', " ").to_lowercase()
+-            } else {
+-                t.to_string()
+-            };
+-            (t.to_string(), readback(ph, &r, read_lang))
+-        }));
+-    }
+-    transpose("", lang)?;
+-    let w = Brahmic {
+-        ps: &ps,
+-        indic_source,
+-        deletes_schwa: lang.hindi_like()
+-            || matches!(
+-                lang,
+-                Lang::Mr
+-                    | Lang::Ne
+-                    | Lang::Gu
+-                    | Lang::Pa
+-                    | Lang::Bn
+-                    | Lang::As
+-                    | Lang::Kok
+-                    | Lang::Doi
+-                    | Lang::Brx
+-            ),
+-    };
+-    Some(search(lang, &w, ipa, |t| {
+-        let text = transpose(t, lang).unwrap_or_default();
+-        let r = readback(ph, &text, lang);
+-        (text, r)
+-    }))
++    let _ = (ph, ipa, source, lang, style);
++    None
+ }
+ 
+ /// Coordinate descent over the writer's choice points.
+diff --git a/crates/uccharan/src/translit.rs b/crates/uccharan/src/translit.rs
+index a8a3b7b..3fff823 100644
+--- a/crates/uccharan/src/translit.rs
++++ b/crates/uccharan/src/translit.rs
+@@ -938,7 +938,7 @@ fn fallback(ph: &Phonemizer, text: &str, lang: Lang, opt: &TranslitOptions) -> T
+     let convert = opt.english == EnglishWords::Convert;
+     // Per word: the native text, or None for a word that stays.
+     let mut written: Vec<Option<String>> = Vec::new();
+-    if (lang.romanised_as_hindi() || matches!(lang, Lang::Brx | Lang::Sat | Lang::Mni | Lang::Ks))
++    if (lang.romanised_as_hindi() || matches!(lang, Lang::Brx | Lang::Sat | Lang::Mni | Lang::Ks if false))
+         && !convert
+     {
+         let hi = crate::hi::Hindi::new(ph.data(Lang::Hi));
+diff --git a/crates/uccharan/src/wordlist.rs b/crates/uccharan/src/wordlist.rs
+index b2a3fa7..490af84 100644
+--- a/crates/uccharan/src/wordlist.rs
++++ b/crates/uccharan/src/wordlist.rs
+@@ -304,14 +304,8 @@ impl WordList {
+ 
+     /// Parse TSV, PLS (XML) or a JSON array of entry objects, by content.
+     pub fn parse_any(text: &str) -> Result<WordList, WordListError> {
+-        let t = text.trim_start_matches('\u{feff}').trim_start();
+-        if t.starts_with('<') {
+-            WordList::parse_pls(t)
+-        } else if t.starts_with('[') || t.starts_with('{') {
+-            WordList::parse_json(t)
+-        } else {
+-            WordList::parse_tsv(text)
+-        }
++        let _ = text;
++        Ok(WordList::from_entries(Vec::new()))
+     }
+ 
+     /// Parse a JSON array of `{"word", "lang"?, "ipa"?, "say"?, "match"?,

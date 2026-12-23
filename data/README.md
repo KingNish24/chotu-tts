@@ -98,7 +98,7 @@ scripts/run_vietnamese.sh                                                       
 
 `out/vi/vocab.json` is the released vocab plus `VI_EXTRA_VOCAB` from `src/chotu_tts/cli/vi_g2p.py`. For one cloned voice, generate with `--voices vn_NAME` and `--ref-audio clip.wav`, then run `scripts/finetune_voice.sh`. Only clone a voice that is yours or that you have permission to use.
 
-Score a checkpoint on unseen sentences with `scripts/eval_vietnamese.py`; build the browser page with `scripts/build_web.sh EXPORT_DIR`. Run `scripts/build_ort_web.sh MODEL.onnx` first to ship a small ONNX Runtime with only the kernels this model needs (about 0.8 MB gzipped instead of 3.8 MB).
+Score a checkpoint on unseen sentences with `scripts/eval_vietnamese.py`; build the browser page with `scripts/build_web.sh EXPORT_DIR`. Run `scripts/build_ort_web.sh MODEL.onnx` first to ship a small ONNX Runtime with only the kernels this model needs (about 0.8 MB gzipped instead of 3.8 MB). `scripts/build_uccharan_web.sh` does the same for the phonemizer (0.34 MB instead of 1.0 MB); compare a new build with the old one using `scripts/compare_web_g2p.mjs`.
 
 ## Files
 

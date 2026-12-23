@@ -32,7 +32,8 @@ function keepSouthernV(text, ipa) {
 }
 
 export async function phonemizeVi(text, region = "north") {
-  text = await normalizeVi(text);
+  // Hindi letters would make uccharan ask for data this page does not ship.
+  text = await normalizeVi(text.replace(/[\u0900-\u097f]+/g, " "));
   const runs = [];
   let cur = false, start = 0;
   for (const m of text.matchAll(WORD)) {
