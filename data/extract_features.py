@@ -29,6 +29,9 @@ VOICES = [
     "am_fenrir", "am_michael", "bf_emma", "bm_lewis",
 ]
 
+# Vietnamese checkpoints have their own voice table (see training/init_vietnamese.py).
+VI_VOICES = ["vn_trucly", "vn_minhquan", "vs_thuydung", "vs_adam"]
+
 _WORKER_VOCAB: Path | None = None
 _WORKER_FEATS_DIR: Path | None = None
 _WORKER_COMPRESS: bool = False
@@ -113,7 +116,9 @@ def _extract_one(task: tuple[int, dict, bool, float | None, float | None]) -> tu
     assert _WORKER_VOCAB is not None and _WORKER_FEATS_DIR is not None
     clip_id = row.get("id", "clip")
     voice = row.get("voice") or "af_bella"
-    spk_id = VOICES.index(voice) if voice in VOICES else 0
+    # Any other vn_*/vs_* voice is a single-voice dataset, so it is speaker 0.
+    voices = VI_VOICES if voice.startswith(("vn_", "vs_")) else VOICES
+    spk_id = voices.index(voice) if voice in voices else 0
     final_path = _WORKER_FEATS_DIR / f"{clip_id}.npz"
     raw_path = _WORKER_FEATS_DIR / f"{clip_id}.raw.npz"
 
@@ -138,10 +143,15 @@ def _extract_one(task: tuple[int, dict, bool, float | None, float | None]) -> tu
         rec["n_frames"] = t80
         return idx, rec, le
 
-    ids = np.asarray(text_to_phoneme_ids(row["text"], _WORKER_VOCAB, voice), dtype=np.int64)
     wav = _read_wav(row["audio_path"])
     t80 = n_frames_80hz(len(wav))
-    durs = _durations_to_frames(row, t80, len(ids))
+    if row.get("ids") and row.get("frames"):
+        # Exact alignment from align_phonemes.py: whole 80 Hz frames per id.
+        ids = np.asarray(row["ids"], dtype=np.int64)
+        durs = np.asarray(row["frames"], dtype=np.int64)
+    else:
+        ids = np.asarray(text_to_phoneme_ids(row["text"], _WORKER_VOCAB, voice), dtype=np.int64)
+        durs = _durations_to_frames(row, t80, len(ids))
     if int(durs.sum()) != t80:
         raise ValueError(f"{clip_id}: durations sum {int(durs.sum())} != frames {t80}")
 

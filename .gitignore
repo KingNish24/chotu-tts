@@ -23,6 +23,7 @@ Thumbs.db
 # Project runtime/cache
 .cache/
 outputs/
+out/
 runs/
 *.wav
 *.mp3

@@ -67,6 +67,7 @@ class ResolutionDiscriminator(nn.Module):
         hop: int = 120,
         win: int = 600,
         channels: tuple[int, ...] = (32, 128, 512),
+        freq_stride: int = 1,
     ):
         super().__init__()
         self.n_fft = n_fft
@@ -75,7 +76,7 @@ class ResolutionDiscriminator(nn.Module):
         convs = []
         in_ch = 2
         for ch in channels:
-            convs.append(weight_norm(nn.Conv2d(in_ch, ch, 3, 1, padding=1)))
+            convs.append(weight_norm(nn.Conv2d(in_ch, ch, 3, (freq_stride, 1), padding=1)))
             convs.append(nn.LeakyReLU(0.1))
             in_ch = ch
         convs.append(weight_norm(nn.Conv2d(in_ch, in_ch, 3, 1, padding=1)))
@@ -104,10 +105,11 @@ class MultiResolutionDiscriminator(nn.Module):
         self,
         resolutions: tuple[tuple[int, int, int], ...] = ((1024, 120, 600), (2048, 240, 1200), (512, 50, 240)),
         channels: tuple[int, ...] = (32, 128, 512),
+        freq_stride: int = 1,
     ):
         super().__init__()
         self.discs = nn.ModuleList(
-            [ResolutionDiscriminator(n_fft, hop, win, channels=channels) for n_fft, hop, win in resolutions]
+            [ResolutionDiscriminator(n_fft, hop, win, channels=channels, freq_stride=freq_stride) for n_fft, hop, win in resolutions]
         )
 
     def forward(self, x: torch.Tensor):
@@ -132,6 +134,15 @@ DISC_PRESETS: dict[str, dict] = {
         "resolutions": ((512, 120, 240), (1024, 240, 600), (2048, 300, 1200)),
         "mrd_channels": (16, 64, 128),
     },
+    # "medium" with the frequency axis halved per layer (as in UnivNet / DAC). The
+    # unstrided spectrogram convolutions take over 95% of a "medium" step on Apple GPUs.
+    "fast": {
+        "periods": (2, 3, 5, 7),
+        "mpd_channels": (16, 64, 128),
+        "resolutions": ((512, 120, 240), (1024, 240, 600), (2048, 300, 1200)),
+        "mrd_channels": (16, 64, 128),
+        "mrd_freq_stride": 2,
+    },
     "full": {
         "periods": (2, 3, 5, 7, 11),
         "mpd_channels": (32, 128, 512, 1024),
@@ -148,10 +159,11 @@ class CombinedDiscriminators(nn.Module):
         mpd_channels: tuple[int, ...] = (32, 128, 512, 1024),
         resolutions: tuple[tuple[int, int, int], ...] = ((1024, 120, 600), (2048, 240, 1200), (512, 50, 240)),
         mrd_channels: tuple[int, ...] = (32, 128, 512),
+        mrd_freq_stride: int = 1,
     ) -> None:
         super().__init__()
         self.mpd = MultiPeriodDiscriminator(periods, mpd_channels)
-        self.mrd = MultiResolutionDiscriminator(resolutions, mrd_channels)
+        self.mrd = MultiResolutionDiscriminator(resolutions, mrd_channels, mrd_freq_stride)
 
     @classmethod
     def from_preset(cls, name: str) -> CombinedDiscriminators:
