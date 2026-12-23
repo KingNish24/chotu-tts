@@ -1,5 +1,12 @@
 // Runs phonemizer + model off the main thread and streams audio back.
-import { loadG2p, phonemizeVi, regionOf, toIds } from "./vi_g2p.js";
+// Everything the first sentence needs starts downloading at once.
+const bytes = async (url) => {
+  const res = await fetch(new URL(url, import.meta.url));
+  if (!res.ok) throw new Error(`${url}: ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+};
+const g2p = import("./vi_g2p.js");
+g2p.catch(() => {}); // boot() reports it
 
 const FIXED = new Set(["phoneme_chunk", "voice_vec", "commit_len"]);
 const STATES = {
@@ -13,15 +20,24 @@ let current = 0;
 
 async function boot({ ep }) {
   // WASM is the default; ?ep=webgpu exists to compare the two.
-  ort = await import(ep === "webgpu" ? "./vendor/ort/ort.webgpu.min.mjs" : "./vendor/ort/ort.wasm.min.mjs");
+  const gpu = ep === "webgpu";
+  const files = Promise.all([
+    bytes(gpu ? "./model/model.onnx" : "./model/model.ort"),
+    gpu ? undefined : bytes("./vendor/ort/ort-wasm-simd-threaded.wasm"),
+  ]);
+  files.catch(() => {}); // awaited below
+  ort = await import(gpu ? "./vendor/ort/ort.webgpu.min.mjs" : "./vendor/ort/ort.wasm.min.mjs");
   ort.env.wasm.wasmPaths = new URL("./vendor/ort/", import.meta.url).href;
   ort.env.wasm.numThreads = 1; // GitHub Pages cannot send the headers threads need
   const [, v, s] = await Promise.all([
-    loadG2p(),
+    g2p.then((m) => m.loadG2p()),
     fetch("./model/vocab.json").then((r) => r.json()),
-    ort.InferenceSession.create(ep === "webgpu" ? "./model/model.onnx" : "./model/model.ort", {
-      executionProviders: ep === "webgpu" ? ["webgpu", "wasm"] : ["wasm"],
-      graphOptimizationLevel: "all",
+    files.then(([model, wasm]) => {
+      if (wasm) ort.env.wasm.wasmBinary = wasm;
+      return ort.InferenceSession.create(model, {
+        executionProviders: gpu ? ["webgpu", "wasm"] : ["wasm"],
+        graphOptimizationLevel: "all",
+      });
     }),
   ]);
   vocab = v;
@@ -43,6 +59,7 @@ const splitSentences = (t) =>
   (t.match(/[^.!?…\n]+[.!?…]*/gu) ?? []).map((s) => s.trim()).filter((s) => /[\p{L}\p{N}]/u.test(s));
 
 async function speak({ job, text, voice }) {
+  const { phonemizeVi, regionOf, toIds } = await g2p;
   const t0 = performance.now();
   const vec = new ort.Tensor("float32", await loadVoice(voice), [1, 224]);
   let first = null, samples = 0, compute = 0;
@@ -82,6 +99,9 @@ onmessage = async ({ data }) => {
     if (data.type === "init") {
       await boot(data);
       postMessage({ type: "ready" });
+      // Fetch what the first sentence would otherwise wait for; English data stays on demand.
+      const { phonemizeVi, regionOf } = await g2p;
+      if (data.voice) await Promise.all([loadVoice(data.voice), phonemizeVi("xin chào", regionOf(data.voice))]).catch(() => {});
     } else if (data.type === "stop") {
       current = data.job;
     } else {

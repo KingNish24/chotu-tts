@@ -91,4 +91,4 @@ worker.onerror = (e) => status(`Không tải được mô hình: ${e.message ?? 
 $("speak").onclick = speak;
 $("stop").onclick = () => { stop(); status("Đã dừng."); };
 $("text").onkeydown = (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) speak(); };
-worker.postMessage({ type: "init", ep: new URLSearchParams(location.search).get("ep") });
+worker.postMessage({ type: "init", voice: $("voice").value, ep: new URLSearchParams(location.search).get("ep") });
