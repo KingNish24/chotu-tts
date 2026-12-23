@@ -19,7 +19,7 @@ async function boot({ ep }) {
   const [, v, s] = await Promise.all([
     loadG2p(),
     fetch("./model/vocab.json").then((r) => r.json()),
-    ort.InferenceSession.create("./model/model.onnx", {
+    ort.InferenceSession.create(ep === "webgpu" ? "./model/model.onnx" : "./model/model.ort", {
       executionProviders: ep === "webgpu" ? ["webgpu", "wasm"] : ["wasm"],
       graphOptimizationLevel: "all",
     }),

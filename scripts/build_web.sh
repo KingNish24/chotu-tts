@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Assemble the static web tester into out/web from an ONNX export directory.
 # Usage: scripts/build_web.sh runs/vi/export [chotu_v0_3_stream_int8.onnx]
+# Uses the small runtime from scripts/build_ort_web.sh when out/ort_web exists, else the stock one.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 EXPORT="${1:?export directory}"; MODEL="${2:-chotu_v0_3_stream_int8.onnx}"; OUT=out/web; NPM=out/web_npm
@@ -17,7 +18,19 @@ U=$NPM/node_modules/uccharan
 cp $U/{index.js,packs.js,LICENSE,NOTICE} $OUT/vendor/uccharan/
 cp $U/dist/uccharan_wasm.js $U/dist/uccharan_wasm_bg.wasm $OUT/vendor/uccharan/dist/
 cp $U/data/{en-us,en-gb,kokoro-en-us}.ucd $OUT/vendor/uccharan/data/
-cp "$EXPORT/$MODEL" $OUT/model/model.onnx; cp "$EXPORT/vocab.json" $OUT/model/
+cp "$EXPORT/vocab.json" $OUT/model/
+[ -z "${WEBGPU:-}" ] || cp "$EXPORT/$MODEL" $OUT/model/model.onnx
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+cp "$EXPORT/$MODEL" "$T/model.onnx"
+"${PY:-.venv/bin/python}" -m onnxruntime.tools.convert_onnx_models_to_ort "$T" --enable_type_reduction \
+  --optimization_style Fixed --target_platform arm >/dev/null
+cp "$T/model.ort" $OUT/model/
+if [ -d out/ort_web ] && [ -z "${WEBGPU:-}" ]; then
+  # The small runtime holds only the listed kernels, so the model must not need others.
+  grep -v "^# - " "$T/required_operators_and_types.config" | diff - web/ort_ops.config >&2 ||
+    { echo "model needs other kernels: rerun scripts/build_ort_web.sh $EXPORT/$MODEL" >&2; exit 1; }
+  cp out/ort_web/ort-wasm-simd-threaded.{mjs,wasm} $OUT/vendor/ort/
+fi
 python3 - "$EXPORT/voices" $OUT/model <<'PY'
 import json, shutil, sys
 from pathlib import Path
