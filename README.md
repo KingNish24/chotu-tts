@@ -61,6 +61,14 @@ pip install "chotu-tts[torch]"
 uv pip install "chotu-tts[onnx]"
 ```
 
+On Linux, live streaming playback also needs the PortAudio system library, which `pip` does not install:
+
+```bash
+sudo apt install libportaudio2  # Debian/Ubuntu
+```
+
+Without it, `import sounddevice` fails with `PortAudio library not found`, and `chotu-tts stream` waits for the full audio before playing it through a system player such as `aplay`.
+
 From source (before a PyPI release):
 
 ```bash
