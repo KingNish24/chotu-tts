@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Chotu TTS tiếng Việt</title>
+<style>
+:root { color-scheme: light dark; --bg:#f7f8f6; --card:#fff; --ink:#1b2420; --dim:#5d6a63; --line:#d9dfda; --accent:#0f6b4f; --on:#fff; }
+@media (prefers-color-scheme: dark) { :root { --bg:#121715; --card:#1a211e; --ink:#e8eeea; --dim:#9aa8a0; --line:#2e3833; --accent:#5cc79f; --on:#0c1a14; } }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin:0; background:var(--bg); color:var(--ink); font:17px/1.6 system-ui, sans-serif; }
+main { max-width: 680px; margin: 0 auto; padding: 48px 20px 64px; }
+h1 { font-size: 30px; line-height:1.2; margin:0 0 8px; text-wrap:balance; }
+p { margin:0 0 24px; color:var(--dim); }
+textarea, select, button, .button { font:inherit; color:inherit; border:1px solid var(--line); border-radius:10px; background:var(--card); }
+textarea { width:100%; min-height:132px; padding:14px 16px; resize:vertical; }
+label { display:block; font-weight:600; margin-bottom:6px; }
+select { padding:10px 12px; }
+.row { display:flex; flex-wrap:wrap; gap:10px; margin-top:14px; align-items:center; }
+button, .button { padding:10px 18px; cursor:pointer; text-decoration:none; }
+button:disabled { opacity:.5; cursor:default; }
+#speak { background:var(--accent); border-color:var(--accent); color:var(--on); font-weight:600; }
+.examples button { font-size:15px; padding:6px 12px; text-align:left; }
+:focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+#status { margin:18px 0 0; min-height:1.6em; }
+dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:16px; margin:20px 0 0; padding-top:20px; border-top:1px solid var(--line); }
+dt { color:var(--dim); font-size:15px; } dd { margin:0; font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; }
+details { margin-top:18px; color:var(--dim); } code { overflow-wrap:anywhere; }
+footer { margin-top:40px; font-size:15px; color:var(--dim); } a { color:inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Chotu TTS tiếng Việt</h1>
+  <p>Gõ một câu rồi nghe thử. Văn bản không rời khỏi máy bạn. Giọng đọc do máy tạo ra.</p>
+  <label for="text">Câu cần đọc</label>
+  <textarea id="text" maxlength="1000">Ê, hôm nay cậu rảnh không? Đi cà phê với mình nha!</textarea>
+  <div class="row" id="voiceRow"><label for="voice" style="margin:0">Giọng</label><select id="voice"></select></div>
+  <div class="row">
+    <button id="speak" disabled>Đọc</button>
+    <button id="stop" disabled>Dừng</button>
+    <a id="download" class="button" download="chotu-tts.wav" hidden>Tải WAV</a>
+  </div>
+  <p id="status" role="status">Đang tải mô hình…</p>
+  <dl id="stats" hidden>
+    <div><dt>Tiếng đầu tiên sau</dt><dd id="first"></dd></div>
+    <div><dt>Nhanh hơn thời gian thực</dt><dd id="speed"></dd></div>
+    <div><dt>Độ dài</dt><dd id="length"></dd></div>
+    <details style="grid-column:1/-1;margin:0"><summary>Phiên âm</summary><code id="phones"></code></details>
+  </dl>
+  <div class="row examples" aria-label="Câu mẫu">
+    <button data-text="Dạ, em cảm ơn anh nhiều ạ!">Dạ, em cảm ơn anh nhiều ạ!</button>
+    <button data-text="Trời ơi, sao giờ này cậu mới tới?">Trời ơi, sao giờ này cậu mới tới?</button>
+    <button data-text="Bạn check email giúp mình với, deadline là thứ sáu đó.">Bạn check email giúp mình với…</button>
+  </div>
+  <footer>Dữ liệu huấn luyện là giọng tổng hợp từ <a href="https://github.com/pnnbao97/VieNeu-TTS">VieNeu-TTS</a>. Dựa trên <a href="https://github.com/KingNish24/chotu-tts">Chotu-TTS</a>. Giấy phép Apache-2.0.</footer>
+</main>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

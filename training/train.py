@@ -20,7 +20,7 @@ import torch
 
 from chotu_tts.models.v03 import ChotuV03Predictor, ChotuV03Vocoder
 from training.config import TrainConfig, lr_scale
-from training.dataset import HOP_80HZ, build_batch, build_vocoder_batch, load_manifest, load_sample
+from training.dataset import HOP_80HZ, build_batch, build_vocoder_batch, load_manifest, load_sample, prefetch
 from training.eval import audio_metrics, duration_eval
 from training.losses import (
     delta_std_loss,
@@ -148,6 +148,11 @@ def _resolve_amp(device: str, amp: str) -> tuple[bool, torch.dtype | None, str, 
     raise ValueError(f"Unsupported --amp value: {amp!r}")
 
 
+def floats(parts: dict) -> dict[str, float]:
+    """Read loss terms back from the device. Slow on GPUs, so only call when logging."""
+    return {k: float(v) for k, v in parts.items()}
+
+
 def _loss_from_outputs(
     out: dict[str, torch.Tensor],
     batch: dict[str, torch.Tensor],
@@ -180,13 +185,13 @@ def _loss_from_outputs(
         + cfg.w_latent * l_latent
     )
     parts = {
-        "dur": float(l_dur.detach()),
-        "mcep": float(l_mcep.detach()),
-        "lf0": float(l_lf0.detach()),
-        "energy": float(l_energy.detach()),
-        "bap": float(l_bap.detach()),
-        "voi": float(l_voi.detach()),
-        "latent": float(l_latent.detach()),
+        "dur": l_dur.detach(),
+        "mcep": l_mcep.detach(),
+        "lf0": l_lf0.detach(),
+        "energy": l_energy.detach(),
+        "bap": l_bap.detach(),
+        "voi": l_voi.detach(),
+        "latent": l_latent.detach(),
     }
     return total, parts
 
@@ -205,7 +210,7 @@ def _forward_loss(
                 batch["ids"], batch["spk"], p_mask=batch["p_mask"]
             )
         l_dur = duration_loss(log_dur.float(), batch["durs"].long(), batch["p_mask"], cfg.dur_loss)
-        return cfg.w_dur * l_dur, {"dur": float(l_dur.detach())}
+        return cfg.w_dur * l_dur, {"dur": l_dur.detach()}
     with ctx:
         out = predictor_outputs(model, batch)
     return _loss_from_outputs(out, batch, cfg, mcep_std=model.mcep_std)
@@ -217,7 +222,7 @@ def _val_metrics(model: ChotuV03Predictor, batch: dict[str, torch.Tensor], cfg: 
         _, log_dur = model.encode_phonemes(batch["ids"], batch["spk"], p_mask=batch["p_mask"])
         return duration_metrics(log_dur, batch["durs"].long(), batch["p_mask"])
     loss, parts = _forward_loss(model, batch, cfg)
-    return {"loss": float(loss), **parts}
+    return {"loss": float(loss), **floats(parts)}
 
 
 def _save_ckpt(path: Path, model, opt, step: int, cfg: TrainConfig) -> None:
@@ -266,6 +271,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--amp", choices=["none", "fp16", "bf16"], default="none",
                     help="Mixed precision mode (fp16 uses GradScaler on CUDA; bf16 needs no scaler)")
     ap.add_argument("--threads", type=int, default=4, help="torch.set_num_threads value")
+    ap.add_argument("--w-latent", type=float, default=TrainConfig.w_latent,
+                    help="Latent->0 regularizer; use 0 when warm-starting with a trained vocoder")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--resume", default=None)
     args = ap.parse_args(argv)
@@ -291,6 +298,7 @@ def main(argv: list[str] | None = None) -> int:
         val_fraction=args.val_fraction,
         device=args.device,
         seed=args.seed,
+        w_latent=args.w_latent,
         resume=Path(args.resume) if args.resume else None,
     )
 
@@ -300,6 +308,9 @@ def main(argv: list[str] | None = None) -> int:
     rows = load_manifest(cfg.manifest)
     train_rows, val_rows = _split(rows, cfg.val_fraction, cfg.seed)
 
+    if cfg.resume is not None and not cfg.model_cfg:
+        # Follow the checkpoint's shape (e.g. its number of voices).
+        cfg.model_cfg = torch.load(cfg.resume, map_location="cpu", weights_only=False).get("model_config") or {}
     model = ChotuV03Predictor(cfg.model_cfg).to(cfg.device).train()
     trainable = _apply_stage_freezing(model, cfg.stage, cfg.stage1_scope)
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -375,6 +386,10 @@ def main(argv: list[str] | None = None) -> int:
     def _amp_ctx():
         return torch.amp.autocast(device_type=dev_type, dtype=amp_dtype) if amp_enabled else nullcontext()
 
+    batches = prefetch(lambda: build_batch(
+        [train_rows[int(rng.integers(0, len(train_rows)))] for _ in range(cfg.batch_size)],
+        cfg.crop_frames, rng,
+    ))
     t0 = time.perf_counter()
     for step in range(start_step, cfg.steps):
         scale = lr_scale(
@@ -386,10 +401,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         for group in opt.param_groups:
             group["lr"] = cfg.lr * scale
-        batch_rows = [
-            train_rows[int(rng.integers(0, len(train_rows)))] for _ in range(cfg.batch_size)
-        ]
-        batch = build_batch(batch_rows, cfg.crop_frames, rng)
+        batch = next(batches)
         batch = {k: v.to(cfg.device) for k, v in batch.items()}
         loss, parts = _forward_loss(model, batch, cfg, amp_ctx=_amp_ctx)
 
@@ -408,6 +420,7 @@ def main(argv: list[str] | None = None) -> int:
             opt.step()
 
         if (step + 1) % cfg.log_every == 0:
+            parts = floats(parts)
             el = time.perf_counter() - t0
             rec = {"step": step + 1, "loss": loss.detach().item(), "elapsed_s": round(el, 1), **parts}
             with log_path.open("a", encoding="utf-8") as f:

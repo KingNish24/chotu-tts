@@ -86,6 +86,20 @@ uv run python data/extract_features.py \
 
 Optional flags: `--vocab path/to/vocab.json` (defaults to v0.3 vocab from Hub), `--workers N` (parallel worker processes), `--resume` (skip already-extracted clips), `--compress` (use `np.savez_compressed`; off by default for faster writes), `--limit`.
 
+## Vietnamese
+
+Kokoro has no Vietnamese, so speech comes from [VieNeu-TTS v3 Turbo](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo) and durations are learned from the clips. Keep the teacher in its own environment (`pip install vieneu==3.7.1 "tokenizers<1" soundfile soxr`).
+
+```bash
+python data/prepare_vi_text.py --input lines.txt --out out/vi/text.jsonl          # project env
+python data/generate_vieneu_dataset.py --text out/vi/text.jsonl --out-dir out/vi/wavs   # teacher env
+scripts/run_vietnamese.sh                                                        # align, features, train
+```
+
+`out/vi/vocab.json` is the released vocab plus `VI_EXTRA_VOCAB` from `src/chotu_tts/cli/vi_g2p.py`. For one cloned voice, generate with `--voices vn_NAME` and `--ref-audio clip.wav`, then run `scripts/finetune_voice.sh`. Only clone a voice that is yours or that you have permission to use.
+
+Score a checkpoint on unseen sentences with `scripts/eval_vietnamese.py`; build the browser page with `scripts/build_web.sh EXPORT_DIR`. Run `scripts/build_ort_web.sh MODEL.onnx` first to ship a small ONNX Runtime with only the kernels this model needs (about 0.8 MB gzipped instead of 3.8 MB). `scripts/build_uccharan_web.sh` does the same for the phonemizer (0.34 MB instead of 1.0 MB); compare a new build with the old one using `scripts/compare_web_g2p.mjs`.
+
 ## Files
 
 | File | Purpose |

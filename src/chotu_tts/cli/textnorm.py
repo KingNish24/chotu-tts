@@ -4,6 +4,8 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
+from .vi_g2p import is_vietnamese_voice, phonemize_vi, region_of
+
 
 def is_british_voice(voice: str) -> bool:
     # HF convention: bf_* / bm_* are British voices.
@@ -35,8 +37,12 @@ def text_to_phoneme_ids(text: str, vocab_path: str | Path, voice: str) -> list[i
         raise ValueError("Text is empty.")
 
     vocab = json.loads(Path(vocab_path).read_text(encoding="utf-8"))
-    g2p = _get_g2p(is_british_voice(voice))
-    ipa = g2p(text)
+    if is_vietnamese_voice(voice):
+        if "ɗ" not in vocab:
+            raise ValueError("Vietnamese voices need the vocab.json exported with the Vietnamese model.")
+        ipa = phonemize_vi(text, region_of(voice))
+    else:
+        ipa = _get_g2p(is_british_voice(voice))(text)
 
     ids: list[int] = [0]  # BOS
     for ch in ipa:
@@ -47,6 +53,6 @@ def text_to_phoneme_ids(text: str, vocab_path: str | Path, voice: str) -> list[i
     if len(ids) <= 2:
         raise ValueError(
             "No phonemes were produced for the input text. "
-            "Check the text language/content (English expected for v0.3)."
+            "Check that the text language matches the voice."
         )
     return ids

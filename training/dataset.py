@@ -18,7 +18,9 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from queue import Queue
+from threading import Thread
+from typing import Any, Callable, Iterator
 
 import numpy as np
 import torch
@@ -189,3 +191,29 @@ def build_vocoder_batch(
         wavs.append(wav.astype(np.float32))
     batch["wav"] = torch.from_numpy(np.stack(wavs))
     return batch
+
+
+def prefetch(make: Callable[[], Any], depth: int = 3) -> Iterator[Any]:
+    """Yield make() forever, building the next items on a background thread.
+
+    One thread calls make() in order, so a seeded generator inside it yields the
+    same batches as calling it inline.
+    """
+    queue: Queue = Queue(maxsize=depth)
+
+    def work() -> None:
+        while True:
+            try:
+                item = (make(), None)
+            except BaseException as e:  # noqa: BLE001 - re-raised in the training loop
+                item = (None, e)
+            queue.put(item)
+            if item[1] is not None:
+                return
+
+    Thread(target=work, daemon=True).start()
+    while True:
+        value, error = queue.get()
+        if error is not None:
+            raise error
+        yield value
