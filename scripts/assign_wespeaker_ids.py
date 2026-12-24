@@ -7,7 +7,8 @@ Usage:
         --out-dir artifacts/wespeaker \
         --sim-threshold 0.72 \
         --max-speakers 128 \
-        --model english \
+        --model Wespeaker/wespeaker-voxceleb-resnet34 \
+        --device cpu \
         --voice-floats 5312 \
         --seed 0
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -174,24 +176,109 @@ def build_init_voice_table(
     return table
 
 
-def extract_wespeaker_embeddings(
-    paths: Sequence[str | Path], model_name: str = "english"
-) -> np.ndarray:
-    """Extract WeSpeaker embeddings for audio paths (lazy import)."""
+def _resolve_wespeaker_model(model_name: str) -> str:
+    """Resolve a local dir, a WeSpeaker Hub asset, or a Hugging Face repo id."""
+    path = Path(model_name)
+    if path.is_dir():
+        return str(path)
+    if "/" not in model_name:
+        return model_name  # WeSpeaker Hub asset name (english, chinese, ...)
+    from huggingface_hub import hf_hub_download
+
+    root = Path(os.environ.get("WESPEAKER_HOME", Path.home() / ".wespeaker"))
+    model_dir = root / model_name.replace("/", "--")
+    model_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("avg_model.pt", "config.yaml"):
+        hf_hub_download(model_name, name, local_dir=str(model_dir))
+    return str(model_dir)
+
+
+def _import_wespeaker():
+    """Import wespeaker with shims for optional / torch-incompatible deps.
+
+    We only use the fbank frontend and never enable VAD, but the package imports
+    s3prl/whisper/w2vbert and eagerly loads Silero VAD. The shims keep those
+    optional pieces from breaking the import on modern torch builds.
+    """
+    import importlib.util
+    import types
+
+    try:
+        spec = importlib.util.find_spec("wespeaker")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.submodule_search_locations:
+        if "wespeaker.frontend" not in sys.modules:
+            frontend_dir = Path(list(spec.submodule_search_locations)[0]) / "frontend"
+            fake_frontend = types.ModuleType("wespeaker.frontend")
+            fake_frontend.__path__ = [str(frontend_dir)]
+            fake_frontend.frontend_class_dict = {"fbank": None}
+            sys.modules["wespeaker.frontend"] = fake_frontend
+
+    prev_silero = sys.modules.get("silero_vad")
+    fake_silero = types.ModuleType("silero_vad")
+    fake_silero.load_silero_vad = lambda *a, **k: None
+    fake_silero.read_audio = lambda *a, **k: None
+    fake_silero.get_speech_timestamps = lambda *a, **k: []
+    sys.modules["silero_vad"] = fake_silero
     try:
         import wespeaker  # type: ignore[import-not-found]
     except ImportError as exc:
         raise ImportError(
-            "wespeaker is not installed. Install it with: pip install wespeaker"
+            "wespeaker is not installed. Install it with: "
+            "pip install git+https://github.com/wenet-e2e/wespeaker.git"
         ) from exc
+    finally:
+        if prev_silero is None:
+            sys.modules.pop("silero_vad", None)
+        else:
+            sys.modules["silero_vad"] = prev_silero
+    return wespeaker
+
+
+def _patch_torchaudio_load() -> None:
+    """Use soundfile when torchaudio requires the optional torchcodec package."""
+    import soundfile as sf
+    import torch
+    import torchaudio
+
+    def _load(path, normalize=True, **kwargs):
+        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+        pcm = torch.from_numpy(data.T.copy())
+        if not normalize:
+            # torchaudio returns int16-range samples when normalize=False.
+            pcm = pcm * 32768.0
+        return pcm, sr
+
+    torchaudio.load = _load
+
+
+def extract_wespeaker_embeddings(
+    paths: Sequence[str | Path],
+    model_name: str = "Wespeaker/wespeaker-voxceleb-resnet34",
+    device: str = "cpu",
+) -> np.ndarray:
+    """Extract WeSpeaker embeddings for audio paths (lazy import)."""
+    wespeaker = _import_wespeaker()
 
     if not paths:
         return np.zeros((0, 0), dtype=np.float32)
 
-    model = wespeaker.load_model(model_name)
+    model = wespeaker.load_model(_resolve_wespeaker_model(model_name))
+    if device and hasattr(model, "set_device"):
+        model.set_device(device)
+
+    patched_torchaudio = False
     embs: list[np.ndarray] = []
     for path in paths:
-        emb = model.extract_embedding(str(path))
+        try:
+            emb = model.extract_embedding(str(path))
+        except ImportError as exc:
+            if patched_torchaudio or "torchcodec" not in str(exc).lower():
+                raise
+            _patch_torchaudio_load()
+            patched_torchaudio = True
+            emb = model.extract_embedding(str(path))
         if emb is None:
             raise ValueError(f"WeSpeaker returned None for audio file: {path}")
         if hasattr(emb, "detach"):
@@ -255,8 +342,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--model",
         type=str,
-        default="english",
-        help="WeSpeaker model name, e.g. 'english' or 'multilingual' (default: english)",
+        default="Wespeaker/wespeaker-voxceleb-resnet34",
+        help=(
+            "WeSpeaker model: a local directory, a Hub asset name "
+            "(english, chinese, campplus, eres2net, vblinkp, vblinkf, w2vbert2_mfa), "
+            "or a Hugging Face repo id (default: Wespeaker/wespeaker-voxceleb-resnet34)"
+        ),
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="cpu",
+        help="Torch device for WeSpeaker, e.g. 'cpu', 'cuda', 'mps' (default: cpu)",
     )
     parser.add_argument(
         "--voice-floats",
@@ -280,7 +377,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     rows = _read_jsonl(args.labels)
     audio_paths = [_row_audio_path(row, i) for i, row in enumerate(rows)]
 
-    embs = extract_wespeaker_embeddings(audio_paths, model_name=args.model)
+    embs = extract_wespeaker_embeddings(
+        audio_paths, model_name=args.model, device=args.device
+    )
     spk_ids, centroids = cluster_embeddings(
         embs, sim_threshold=args.sim_threshold, max_speakers=args.max_speakers
     )

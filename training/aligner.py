@@ -116,8 +116,8 @@ class ConformerCTCModel(nn.Module):
     def out_lengths(self, lengths: torch.Tensor) -> torch.Tensor:
         return torch.div(lengths + (self.subsample - 1), self.subsample, rounding_mode="floor")
 
-    def forward(self, mel: torch.Tensor, lengths: torch.Tensor):
-        """mel [B, T, M] -> (logits [B, T//subsample, V], out lengths)."""
+    def forward(self, mel: torch.Tensor, lengths: torch.Tensor, return_hidden: bool = False):
+        """mel [B, T, M] -> (logits [B, T//subsample, V], out lengths[, hidden])."""
         h = mel.transpose(1, 2)  # [B, M, T]
         h = self.frontend(h).transpose(1, 2)  # [B, T/subsample, dim]
         pad_mask = None
@@ -129,7 +129,10 @@ class ConformerCTCModel(nn.Module):
             ).to(h.dtype)
         for blk in self.blocks:
             h = blk(h, mask=pad_mask)
-        return self.out(h), out_len
+        logits = self.out(h)
+        if return_hidden:
+            return logits, out_len, h
+        return logits, out_len
 
 
 # -- CTC forced alignment (Viterbi) ---------------------------------------

@@ -144,7 +144,7 @@ def test_extract_wespeaker_embeddings_lazy_import_hint(monkeypatch: pytest.Monke
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", fake_import)
-    with pytest.raises(ImportError, match="pip install wespeaker"):
+    with pytest.raises(ImportError, match="wespeaker is not installed"):
         awi.extract_wespeaker_embeddings(["a.wav"], model_name="english")
 
 
@@ -193,9 +193,10 @@ def test_main_end_to_end_updates_jsonl_and_writes_npy(
     )
     captured: dict[str, object] = {}
 
-    def fake_extract(paths, model_name="english"):
+    def fake_extract(paths, model_name="english", device="cpu"):
         captured["paths"] = list(paths)
         captured["model_name"] = model_name
+        captured["device"] = device
         return fake_embs
 
     monkeypatch.setattr(awi, "extract_wespeaker_embeddings", fake_extract)
@@ -221,7 +222,11 @@ def test_main_end_to_end_updates_jsonl_and_writes_npy(
         ]
     )
     assert rc == 0
-    assert captured == {"paths": ["utt1.wav", "utt2.wav", "utt3.wav"], "model_name": "multilingual"}
+    assert captured == {
+        "paths": ["utt1.wav", "utt2.wav", "utt3.wav"],
+        "model_name": "multilingual",
+        "device": "cpu",
+    }
 
     out_rows = [
         json.loads(line)

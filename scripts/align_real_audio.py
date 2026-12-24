@@ -37,6 +37,32 @@ def load_model(checkpoint: str, device: torch.device):
     return model, charset, cfg
 
 
+def attribute_blanks(path: list[int], mode: str) -> list[int]:
+    """Attribute blank runs between emitted phones to a neighbouring phone."""
+    idx = [i for i, t in enumerate(path) if t >= 0]
+    if not idx:
+        return []
+    seg = path[idx[0] : idx[-1] + 1]
+    durs: dict[int, float] = {}
+    pending, prev = 0, None
+    for t in seg:
+        if t < 0:
+            pending += 1
+            continue
+        durs.setdefault(t, 0.0)
+        if prev is not None and pending:
+            if mode == "prev":
+                durs[prev] += pending
+            elif mode == "next":
+                durs[t] += pending
+            else:
+                durs[prev] += pending / 2
+                durs[t] += pending / 2
+        durs[t] += 1
+        prev, pending = t, 0
+    return [int(durs[i]) for i in range(max(durs) + 1)]
+
+
 def _align_side_channel(raw, base_len: int, kept_indices: list[int]) -> list[int] | None:
     if raw is None:
         return None
@@ -68,6 +94,13 @@ def main() -> None:
     ap.add_argument("--max-frames", type=int, default=80)
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--device", default="cpu")
+    ap.add_argument(
+        "--blank-to-phone",
+        choices=["none", "prev", "next", "split"],
+        default="none",
+        help="Attribute blank runs to a neighbouring phoneme when computing durations.",
+    )
+    ap.add_argument("--limit", type=int, default=0, help="Only process the first N rows (0 = all)")
     args = ap.parse_args()
 
     torch.set_num_threads(args.threads)
@@ -82,6 +115,8 @@ def main() -> None:
         for line in Path(args.labels).read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+    if args.limit:
+        rows = rows[: args.limit]
 
     out = []
     reasons_count: dict[str, int] = {}
@@ -108,6 +143,13 @@ def main() -> None:
                 res = None
             else:
                 res = align_with_confidence(log_probs, targets)
+                if args.blank_to_phone != "none":
+                    attributed = attribute_blanks(
+                        res["path"].tolist(), args.blank_to_phone
+                    )
+                    s_len = len(target_ids)
+                    attributed = (attributed + [0] * s_len)[:s_len]
+                    res["durations"] = torch.tensor(attributed, dtype=torch.long)
                 # Aligner frames are at (sample_rate / hop) / subsample Hz,
                 # e.g. 25 Hz; convert to the 80 Hz training grid by scaling
                 # cumulative boundaries (no rounding drift).

@@ -247,7 +247,7 @@ def test_colab_prep_cli_default_sample_rate(
             "labels": str(tmp_path / "labels.jsonl"),
         }
 
-    monkeypatch.setattr(cpf, "_require_deps", lambda: (None, None, None, None))
+    monkeypatch.setattr(cpf, "_require_deps", lambda *args, **kwargs: (None, None, None, None))
     monkeypatch.setattr(cpf, "_wire_espeakng_loader", lambda: None)
     monkeypatch.setattr(cpf, "_process_language", fake_process_language)
     monkeypatch.setattr(
