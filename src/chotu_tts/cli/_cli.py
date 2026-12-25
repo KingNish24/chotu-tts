@@ -67,13 +67,14 @@ class RunStats:
             self.audio_s = self.n_samples / self.sample_rate
             return
 
-        q: queue.Queue = queue.Queue(maxsize=4)
+        q: queue.Queue = queue.Queue()
         done = object()
 
         def producer() -> None:
             try:
                 for chunk in chunks:
-                    q.put((chunk, time.perf_counter()))
+                    ts = time.perf_counter()
+                    q.put((chunk, ts))
             except BaseException as e:  # forward errors to the consumer
                 q.put((e, None))
             q.put((done, None))

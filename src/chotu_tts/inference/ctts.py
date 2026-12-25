@@ -8,6 +8,7 @@ from __future__ import annotations
 from array import array
 import ctypes
 import platform
+import threading
 from pathlib import Path
 from typing import Iterator
 
@@ -93,11 +94,30 @@ class CttsBackend(Backend):
         enc_window: int = 28,
         dec_window: int = 58,
         lib_path: str | Path | None = None,
+        prewarm_g2p: bool = True,
     ) -> None:
-        self._lib = _load_lib(Path(lib_path) if lib_path else None)
         self.vocab_path = Path(vocab_path)
         self.model_path = Path(model_path)
         self._loaded_voice: Path | None = None
+
+        g2p_thread: threading.Thread | None = None
+        if prewarm_g2p:
+            british = Path(voice_path).stem.startswith(("bf_", "bm_")) if voice_path is not None else False
+            vocab_str = str(self.vocab_path)
+
+            def _warm_g2p() -> None:
+                try:
+                    from chotu_tts.cli.textnorm import _get_g2p, _load_vocab
+
+                    _load_vocab(vocab_str)
+                    _get_g2p(british)("hello")
+                except Exception:
+                    pass
+
+            g2p_thread = threading.Thread(target=_warm_g2p, daemon=True)
+            g2p_thread.start()
+
+        self._lib = _load_lib(Path(lib_path) if lib_path else None)
         self.sample_rate = int(self._lib.ctts_sample_rate() or sample_rate)
 
         self._lib.ctts_set_threads(int(num_threads))
@@ -109,6 +129,9 @@ class CttsBackend(Backend):
 
         if voice_path is not None:
             self._ensure_voice(voice_path)
+
+        if g2p_thread is not None:
+            g2p_thread.join()
 
     def _ensure_voice(self, voice_path: str | Path) -> None:
         vp = Path(voice_path)
