@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from array import array
 import argparse
 import queue
 import sys
@@ -7,12 +8,17 @@ import threading
 import time
 from typing import Iterable, Iterator
 
-import numpy as np
-
 from . import __version__
 from .audio import play_audio, save_wav
-from .config import DEFAULT_PT_FILE, DEFAULT_VOICE, ONNX_FILES, SAMPLE_RATE, VERSION, VOICES
-from .hub import get_onnx_model_path, get_pt_model_path, get_vocab_path, get_voice_path
+from .config import CTTS_FILES, DEFAULT_PT_FILE, DEFAULT_VOICE, ONNX_FILES, SAMPLE_RATE, VERSION, VOICES
+from .hub import (
+    get_ctts_model_path,
+    get_ctts_voice_path,
+    get_onnx_model_path,
+    get_pt_model_path,
+    get_vocab_path,
+    get_voice_path,
+)
 
 LOG_MODES = ("quiet", "default", "verbose")
 
@@ -34,21 +40,40 @@ class RunStats:
         self.n_samples: int = 0
         self.n_chunks: int = 0
 
-    def wrap(self, chunks: Iterable[np.ndarray]) -> Iterator[np.ndarray]:
-        """Measure generation in a producer thread.
-
-        Chunks are timestamped when the model *produces* them, not when the
-        consumer (e.g. blocking playback) drains them, so RTF stays honest
-        even when audio is played in real time.
-        """
+    def wrap(self, chunks: Iterable, threaded: bool = True) -> Iterator:
+        """Measure generation. Use threaded=False for --out to avoid GIL/queue TTFA overhead."""
         self.t_start = time.perf_counter()
+        if not threaded:
+            for chunk in chunks:
+                ts = time.perf_counter()
+                n = len(chunk)
+                if n == 0:
+                    continue
+                if self.ttfa_s is None:
+                    self.ttfa_s = ts - self.t_start
+                self.last_ts = ts
+                self.n_chunks += 1
+                self.n_samples += n
+                if self.mode == "verbose":
+                    audio_s = self.n_samples / self.sample_rate
+                    elapsed = ts - self.t_start
+                    print(
+                        f"[chunk {self.n_chunks:03d}] {n:6d} samples | "
+                        f"elapsed={elapsed * 1000:8.1f} ms | audio={audio_s:6.2f} s",
+                        file=sys.stderr,
+                    )
+                yield chunk
+            self.total_s = (self.last_ts - self.t_start) if self.last_ts is not None else 0.0
+            self.audio_s = self.n_samples / self.sample_rate
+            return
+
         q: queue.Queue = queue.Queue(maxsize=4)
         done = object()
 
         def producer() -> None:
             try:
                 for chunk in chunks:
-                    q.put((np.asarray(chunk, dtype=np.float32).reshape(-1), time.perf_counter()))
+                    q.put((chunk, time.perf_counter()))
             except BaseException as e:  # forward errors to the consumer
                 q.put((e, None))
             q.put((done, None))
@@ -63,18 +88,19 @@ class RunStats:
             if isinstance(item, BaseException):
                 raise item
             c = item
-            if c.size == 0:
+            n = len(c)
+            if n == 0:
                 continue
             if self.ttfa_s is None:
                 self.ttfa_s = ts - self.t_start
             self.last_ts = ts
             self.n_chunks += 1
-            self.n_samples += c.size
+            self.n_samples += n
             if self.mode == "verbose":
                 audio_s = self.n_samples / self.sample_rate
                 elapsed = ts - self.t_start
                 print(
-                    f"[chunk {self.n_chunks:03d}] {c.size:6d} samples | "
+                    f"[chunk {self.n_chunks:03d}] {n:6d} samples | "
                     f"elapsed={elapsed * 1000:8.1f} ms | audio={audio_s:6.2f} s",
                     file=sys.stderr,
                 )
@@ -110,7 +136,10 @@ def _build_parser() -> argparse.ArgumentParser:
         sp.add_argument("text", help="Text to synthesize")
         sp.add_argument("--voice", default=DEFAULT_VOICE, help=f"Voice name (default: {DEFAULT_VOICE})")
         sp.add_argument("--model-version", default="v0.3", help="Model version (default: v0.3, hardcoded)")
-        sp.add_argument("--backend", choices=["auto", "onnx", "pt"], default="auto")
+        sp.add_argument("--backend", choices=["auto", "ctts", "onnx", "pt"], default="auto")
+        sp.add_argument("--ctts-model", choices=sorted(CTTS_FILES), default="int8", help="CTTS build to use")
+        sp.add_argument("--ctts-path", default=None, help="Local .ctts model path override")
+        sp.add_argument("--voice-path", default=None, help="Local voice .bin path override")
         sp.add_argument("--onnx-model", choices=sorted(ONNX_FILES), default="int8_mm", help="ONNX build to use")
         sp.add_argument("--out", default=None, help="Output WAV path. If omitted, plays audio.")
         sp.add_argument(
@@ -146,10 +175,17 @@ def _build_parser() -> argparse.ArgumentParser:
 def _pick_backend(name: str, device: str = "auto") -> str:
     if name != "auto":
         return name
-    # Auto: the PyTorch backend is the only one that can use CUDA/MPS, so prefer
-    # it when a GPU is requested/available. Otherwise prefer ONNX, then fall back to PT.
+    # Auto: prefer native zero-dep .ctts on CPU (works on CPython & PyPy with no ONNX/PyTorch).
+    # Use PyTorch only when CUDA/MPS is requested/available.
     if _resolve_device(device) in ("cuda", "mps"):
         return "pt"
+    try:
+        from chotu_tts.inference.ctts import find_ctts_library
+
+        if find_ctts_library() is not None:
+            return "ctts"
+    except Exception:
+        pass
     try:
         import onnxruntime  # noqa: F401
 
@@ -162,7 +198,7 @@ def _pick_backend(name: str, device: str = "auto") -> str:
         return "pt"
     except Exception:
         raise RuntimeError(
-            "No inference backend available. Install `chotu-tts[onnx]` or `chotu-tts[torch]`."
+            "No inference backend available. Install `chotu-tts`, `chotu-tts[onnx]`, or `chotu-tts[torch]`."
         )
 
 
@@ -184,6 +220,16 @@ def _resolve_device(name: str) -> str:
 def _load_backend(args: argparse.Namespace):
     backend = _pick_backend(args.backend, args.device)
     vocab_path = get_vocab_path()
+    if backend == "ctts":
+        from chotu_tts.inference.ctts import CttsBackend
+
+        model_path = args.ctts_path or get_ctts_model_path(args.ctts_model)
+        return backend, CttsBackend(
+            model_path=model_path,
+            vocab_path=vocab_path,
+            sample_rate=SAMPLE_RATE,
+            num_threads=args.threads,
+        )
     if backend == "onnx":
         from chotu_tts.inference.onnx import OnnxBackend
 
@@ -210,7 +256,19 @@ def _validate_voice(voice: str) -> None:
         )
 
 
-def _emit(audio: np.ndarray, out: str | None, sample_rate: int) -> None:
+def _concat_audio(chunks: Iterable) -> array:
+    out = array("f")
+    for c in chunks:
+        if isinstance(c, array) and c.typecode == "f":
+            out.extend(c)
+        elif hasattr(c, "tobytes") and getattr(c, "dtype", None) is not None and str(c.dtype) == "float32":
+            out.frombytes(c.tobytes())
+        else:
+            out.extend(float(x) for x in c)
+    return out
+
+
+def _emit(audio, out: str | None, sample_rate: int) -> None:
     if out:
         path = save_wav(out, audio, sample_rate)
         print(str(path))
@@ -218,23 +276,24 @@ def _emit(audio: np.ndarray, out: str | None, sample_rate: int) -> None:
         play_audio(audio, sample_rate)
 
 
-def _stream_chunks(chunks: Iterable[np.ndarray], out: str | None, sample_rate: int) -> None:
+def _stream_chunks(chunks: Iterable, out: str | None, sample_rate: int) -> None:
     if out:
-        chunk_list = [np.asarray(c, dtype=np.float32).reshape(-1) for c in chunks]
-        chunk_list = [c for c in chunk_list if c.size]
-        if not chunk_list:
+        merged = _concat_audio(chunks)
+        if not merged:
             raise RuntimeError("No audio chunks were generated.")
-        save_path = save_wav(out, np.concatenate(chunk_list).astype(np.float32), sample_rate)
+        save_path = save_wav(out, merged, sample_rate)
         print(str(save_path))
         return
 
     # Incremental playback when sounddevice is available.
     try:
+        import numpy as np
         import sounddevice as sd  # type: ignore
     except Exception:
         sd = None
+        np = None  # type: ignore
 
-    if sd is not None:
+    if sd is not None and np is not None:
         played = False
         try:
             with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
@@ -250,11 +309,10 @@ def _stream_chunks(chunks: Iterable[np.ndarray], out: str | None, sample_rate: i
                 raise RuntimeError(f"Playback failed mid-stream: {e}") from e
 
     # Fallback: collect then play.
-    parts = [np.asarray(c, dtype=np.float32).reshape(-1) for c in chunks]
-    parts = [p for p in parts if p.size]
-    if not parts:
+    merged = _concat_audio(chunks)
+    if not merged:
         raise RuntimeError("No audio chunks were generated.")
-    play_audio(np.concatenate(parts).astype(np.float32), sample_rate)
+    play_audio(merged, sample_rate)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -269,6 +327,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "models":
         print(f"version: {VERSION} (default)")
+        print("ctts (default):")
+        for k, v in CTTS_FILES.items():
+            print(f"  {k}: {v}")
         print("onnx:")
         for k, v in ONNX_FILES.items():
             print(f"  {k}: {v}")
@@ -281,30 +342,36 @@ def main(argv: list[str] | None = None) -> int:
 
     _validate_voice(args.voice)
     backend_name, backend = _load_backend(args)
-    voice_path = get_voice_path(args.voice)
+    if args.voice_path:
+        voice_path = args.voice_path
+    elif backend_name == "ctts":
+        voice_path = get_ctts_voice_path(args.voice)
+    else:
+        voice_path = get_voice_path(args.voice)
     if args.log != "quiet":
         print(f"[chotu-tts] version={VERSION} backend={backend_name} voice={args.voice}", file=sys.stderr)
 
-    # Warm up G2P/spacy once so stats measure TTS generation, not one-time setup.
-    from .textnorm import text_to_phoneme_ids
+    # Warm up G2P once only for non-ctts backends (ctts uses first-phrase streaming G2P!).
+    if backend_name != "ctts":
+        from .textnorm import text_to_phoneme_ids
 
-    text_to_phoneme_ids(args.text, get_vocab_path(), args.voice)
+        text_to_phoneme_ids(args.text, get_vocab_path(), args.voice)
 
     stats = RunStats(mode=args.log, sample_rate=getattr(backend, "sample_rate", SAMPLE_RATE), label=args.command)
+    use_thread = args.out is None
 
     if args.command == "synth":
-        # Run inside the measured generator so TTFA/total cover the actual synthesis.
-        def _synth() -> Iterator[np.ndarray]:
+        def _synth() -> Iterator:
             yield backend.synthesize(args.text, args.voice, voice_path=str(voice_path))
 
-        out_chunks = list(stats.wrap(_synth()))
+        out_chunks = list(stats.wrap(_synth(), threaded=use_thread))
         stats.report()
-        _emit(np.concatenate(out_chunks), args.out, stats.sample_rate)
+        _emit(_concat_audio(out_chunks), args.out, stats.sample_rate)
         return 0
 
     if args.command == "stream":
         chunks = backend.stream(args.text, args.voice, voice_path=str(voice_path))
-        measured = stats.wrap(chunks)
+        measured = stats.wrap(chunks, threaded=use_thread)
         try:
             _stream_chunks(measured, args.out, stats.sample_rate)
         finally:

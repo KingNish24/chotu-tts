@@ -6,6 +6,8 @@ from ._version import __version__
 
 from .cli.hub import (
     get_config_path,
+    get_ctts_model_path,
+    get_ctts_voice_path,
     get_onnx_model_path,
     get_pt_model_path,
     get_vocab_path,
@@ -14,9 +16,12 @@ from .cli.hub import (
 
 __all__ = [
     "__version__",
+    "CttsBackend",
     "OnnxBackend",
     "TorchBackend",
     "get_config_path",
+    "get_ctts_model_path",
+    "get_ctts_voice_path",
     "get_onnx_model_path",
     "get_pt_model_path",
     "get_vocab_path",
@@ -25,6 +30,10 @@ __all__ = [
 
 
 def __getattr__(name: str):
+    if name == "CttsBackend":
+        from .inference.ctts import CttsBackend
+
+        return CttsBackend
     if name == "OnnxBackend":
         from .inference.onnx import OnnxBackend
 

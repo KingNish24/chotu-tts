@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from array import array
 import os
 import shutil
 import subprocess
@@ -7,16 +8,24 @@ import sys
 import tempfile
 import wave
 from pathlib import Path
+from typing import Iterable
 
-import numpy as np
+
+def _to_float_array(audio) -> array:
+    if isinstance(audio, array) and audio.typecode == "f":
+        return audio
+    if hasattr(audio, "tobytes") and getattr(audio, "dtype", None) is not None and str(audio.dtype) == "float32":
+        out = array("f")
+        out.frombytes(audio.tobytes())
+        return out
+    return array("f", audio)
 
 
-def save_wav(path: str | Path, audio: np.ndarray, sample_rate: int) -> Path:
+def save_wav(path: str | Path, audio, sample_rate: int) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    audio = np.asarray(audio, dtype=np.float32).reshape(-1)
-    audio = np.clip(audio, -1.0, 1.0)
-    pcm = (audio * 32767.0).astype(np.int16)
+    floats = _to_float_array(audio)
+    pcm = array("h", (int((-1.0 if x < -1.0 else (1.0 if x > 1.0 else x)) * 32767.0) for x in floats))
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
@@ -63,10 +72,11 @@ def _play_with_system_command(path: Path) -> bool:
     return False
 
 
-def play_audio(audio: np.ndarray, sample_rate: int) -> None:
+def play_audio(audio, sample_rate: int) -> None:
     """Play audio using the best available backend."""
     # 1) sounddevice (best for in-memory playback)
     try:
+        import numpy as np
         import sounddevice as sd  # type: ignore
 
         sd.play(np.asarray(audio, dtype=np.float32), sample_rate)
