@@ -15,6 +15,8 @@ Run from the repo root after `uv pip install -e ".[onnx]"`:
 | [`blend_voices.py`](blend_voices.py) | Blend two voices and synthesize |
 | [`llm_duplex.py`](llm_duplex.py) | Sentence-level LLM-to-audio streaming |
 
+See [`guides/llm-voice-agent.md`](../guides/llm-voice-agent.md) for wiring `llm_duplex.py` to a live OpenAI-compatible streaming LLM endpoint.
+
 ```bash
 python examples/quickstart.py
 ```
