@@ -1,0 +1,6 @@
+node_modules/
+wasm/*.mjs
+wasm/*.wasm
+wasm/relaxed/*.mjs
+wasm/relaxed/*.wasm
+src/engine.js

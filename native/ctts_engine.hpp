@@ -211,6 +211,7 @@ private:
     std::vector<float> enc_inv_freq_;
     std::vector<float> dec_inv_freq_;
     std::vector<float> stem_w_unfold_;
+    std::vector<float> dwconv_t_;  // Transposed [block][k][vd] dwconv weights (SIMD builds)
 };
 
 }  // namespace ctts

@@ -1,0 +1,38 @@
+{
+  "name": "chotu-tts",
+  "version": "0.3.1",
+  "description": "Chotu-TTS in the browser/Node: ultra-small streaming TTS (.ctts Wasm engine + uccharan G2P).",
+  "license": "Apache-2.0",
+  "author": "KingNish",
+  "homepage": "https://github.com/KingNish24/chotu-tts",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KingNish24/chotu-tts.git",
+    "directory": "js"
+  },
+  "bugs": "https://github.com/KingNish24/chotu-tts/issues",
+  "keywords": ["tts", "text-to-speech", "streaming", "ctts", "wasm", "g2p", "uccharan"],
+  "type": "module",
+  "main": "./src/index.js",
+  "module": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    }
+  },
+  "files": ["src", "wasm", "README.md", "LICENSE"],
+  "sideEffects": false,
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "test": "node --test \"test/**/*.test.mjs\""
+  },
+  "dependencies": {
+    "uccharan": "1.2.2"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

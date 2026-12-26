@@ -24,6 +24,15 @@
 #define CTTS_AVX2 0
 #endif
 
+// Wasm SIMD128 kernels live only in the non-AVX2 branches below; native
+// AVX2 code above/beside them is unchanged.
+#if defined(__wasm_simd128__) && !CTTS_AVX2
+#include <wasm_simd128.h>
+#define CTTS_WASM_SIMD 1
+#else
+#define CTTS_WASM_SIMD 0
+#endif
+
 namespace ctts {
 
 namespace {
@@ -255,6 +264,105 @@ inline __m256 fast_expf_avx2(__m256 x) {
     __m256 scale = _mm256_castsi256_ps(_mm256_slli_epi32(ki, 23));
     return _mm256_mul_ps(p, scale);
 }
+
+inline void sincos_avx2(__m256 x, __m256& s, __m256& c) {
+    // MXCSR-independent rounding (host process may set non-default mode).
+    __m256 kf = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(0.6366197723675813f)),
+                                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256i k = _mm256_cvttps_epi32(kf);
+    __m256 r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(1.5707963267948966f), x);
+    r = _mm256_fnmadd_ps(kf, _mm256_set1_ps(4.371139000670287e-08f), r);
+    __m256 r2 = _mm256_mul_ps(r, r);
+    __m256 sp = _mm256_set1_ps(-7.647163731819816e-13f);
+    sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(1.6059043836821613e-10f));
+    sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(-2.5050760252e-08f));
+    sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(2.7557313700e-06f));
+    sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(-1.9841269826e-04f));
+    sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(8.3333332995e-03f));
+    sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(-1.6666666529e-01f));
+    sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(1.0f));
+    s = _mm256_mul_ps(r, sp);
+    __m256 cp = _mm256_set1_ps(-1.1470745597729725e-11f);
+    cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(2.08767569878681e-09f));
+    cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(-2.7557313700e-07f));
+    cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(2.4801587302e-05f));
+    cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(-1.3888888889e-03f));
+    cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(4.1666666667e-02f));
+    cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(-0.5f));
+    cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(1.0f));
+    c = cp;
+    __m256i odd = _mm256_cmpeq_epi32(_mm256_and_si256(k, _mm256_set1_epi32(1)), _mm256_set1_epi32(1));
+    __m256i two = _mm256_cmpeq_epi32(_mm256_and_si256(k, _mm256_set1_epi32(2)), _mm256_set1_epi32(2));
+    __m256 s_abs = _mm256_blendv_ps(s, c, _mm256_castsi256_ps(odd));
+    __m256 c_abs = _mm256_blendv_ps(c, s, _mm256_castsi256_ps(odd));
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    s = _mm256_blendv_ps(s_abs, _mm256_xor_ps(s_abs, sign), _mm256_castsi256_ps(two));
+    c = _mm256_blendv_ps(c_abs, _mm256_xor_ps(c_abs, sign), _mm256_castsi256_ps(_mm256_xor_si256(odd, two)));
+}
+#endif
+
+#if CTTS_WASM_SIMD
+inline v128_t fast_expf_wasm(v128_t x) {
+    x = wasm_f32x4_min(wasm_f32x4_max(x, wasm_f32x4_splat(-88.0f)), wasm_f32x4_splat(88.0f));
+    const v128_t log2e = wasm_f32x4_splat(1.4426950408889634f);
+    const v128_t ln2 = wasm_f32x4_splat(0.6931471805599453f);
+    const v128_t c0 = wasm_f32x4_splat(1.0f);
+    const v128_t c2 = wasm_f32x4_splat(0.5f);
+    const v128_t c3 = wasm_f32x4_splat(0.16666667f);
+    const v128_t c4 = wasm_f32x4_splat(0.041666668f);
+    v128_t fx = wasm_f32x4_mul(x, log2e);
+    v128_t fk = wasm_f32x4_nearest(fx);
+    v128_t r = wasm_f32x4_sub(x, wasm_f32x4_mul(fk, ln2));
+    v128_t p = wasm_f32x4_add(wasm_f32x4_mul(r, c4), c3);
+    p = wasm_f32x4_add(wasm_f32x4_mul(r, p), c2);
+    p = wasm_f32x4_add(wasm_f32x4_mul(r, p), c0);
+    p = wasm_f32x4_add(wasm_f32x4_mul(r, p), c0);
+    v128_t ki = wasm_i32x4_add(wasm_i32x4_trunc_sat_f32x4(fk), wasm_i32x4_splat(127));
+    float sf[4];
+    wasm_v128_store(sf, wasm_i32x4_shl(ki, 23));
+    return wasm_f32x4_mul(p, wasm_v128_load(sf));
+}
+
+// sin/cos via range reduction to [-pi/4, pi/4] + Taylor Horner + quadrant
+// blend. Replaces 2 libm calls per bin in the DSP spectrum loop.
+inline void sincos_wasm(v128_t x, v128_t& s, v128_t& c) {
+    v128_t kr = wasm_f32x4_nearest(wasm_f32x4_mul(x, wasm_f32x4_splat(0.6366197723675813f)));
+    v128_t ki = wasm_i32x4_trunc_sat_f32x4(kr);
+    v128_t r = wasm_f32x4_sub(x, wasm_f32x4_mul(kr, wasm_f32x4_splat(1.5707963267948966f)));
+    r = wasm_f32x4_sub(r, wasm_f32x4_mul(kr, wasm_f32x4_splat(4.371139000670287e-08f)));
+    v128_t r2 = wasm_f32x4_mul(r, r);
+    v128_t sp = wasm_f32x4_splat(-7.647163731819816e-13f);
+    sp = wasm_f32x4_add(wasm_f32x4_mul(sp, r2), wasm_f32x4_splat(1.6059043836821613e-10f));
+    sp = wasm_f32x4_add(wasm_f32x4_mul(sp, r2), wasm_f32x4_splat(-2.5050760252e-08f));
+    sp = wasm_f32x4_add(wasm_f32x4_mul(sp, r2), wasm_f32x4_splat(2.7557313700e-06f));
+    sp = wasm_f32x4_add(wasm_f32x4_mul(sp, r2), wasm_f32x4_splat(-1.9841269826e-04f));
+    sp = wasm_f32x4_add(wasm_f32x4_mul(sp, r2), wasm_f32x4_splat(8.3333332995e-03f));
+    sp = wasm_f32x4_add(wasm_f32x4_mul(sp, r2), wasm_f32x4_splat(-1.6666666529e-01f));
+    sp = wasm_f32x4_add(wasm_f32x4_mul(sp, r2), wasm_f32x4_splat(1.0f));
+    s = wasm_f32x4_mul(r, sp);
+    v128_t cp = wasm_f32x4_splat(-1.1470745597729725e-11f);
+    cp = wasm_f32x4_add(wasm_f32x4_mul(cp, r2), wasm_f32x4_splat(2.08767569878681e-09f));
+    cp = wasm_f32x4_add(wasm_f32x4_mul(cp, r2), wasm_f32x4_splat(-2.7557313700e-07f));
+    cp = wasm_f32x4_add(wasm_f32x4_mul(cp, r2), wasm_f32x4_splat(2.4801587302e-05f));
+    cp = wasm_f32x4_add(wasm_f32x4_mul(cp, r2), wasm_f32x4_splat(-1.3888888889e-03f));
+    cp = wasm_f32x4_add(wasm_f32x4_mul(cp, r2), wasm_f32x4_splat(4.1666666667e-02f));
+    cp = wasm_f32x4_add(wasm_f32x4_mul(cp, r2), wasm_f32x4_splat(-0.5f));
+    cp = wasm_f32x4_add(wasm_f32x4_mul(cp, r2), wasm_f32x4_splat(1.0f));
+    c = cp;
+    v128_t odd = wasm_i32x4_eq(wasm_v128_and(ki, wasm_i32x4_splat(1)), wasm_i32x4_splat(1));
+    v128_t two = wasm_i32x4_eq(wasm_v128_and(ki, wasm_i32x4_splat(2)), wasm_i32x4_splat(2));
+    v128_t s_abs = wasm_v128_bitselect(c, s, odd);
+    v128_t c_abs = wasm_v128_bitselect(s, c, odd);
+    v128_t neg1 = wasm_f32x4_splat(-1.0f);
+    s = wasm_v128_bitselect(wasm_f32x4_mul(s_abs, neg1), s_abs, two);
+    c = wasm_v128_bitselect(wasm_f32x4_mul(c_abs, neg1), c_abs, wasm_v128_xor(odd, two));
+}
+
+inline float hsum128(v128_t v) {
+    float s[4];
+    wasm_v128_store(s, v);
+    return (s[0] + s[1]) + (s[2] + s[3]);
+}
 #endif
 
 inline void silu_vec(float* x, int n) {
@@ -266,6 +374,16 @@ inline void silu_vec(float* x, int n) {
         __m256 v = _mm256_loadu_ps(x + i);
         __m256 e = fast_expf_avx2(_mm256_sub_ps(zero, v));
         _mm256_storeu_ps(x + i, _mm256_div_ps(v, _mm256_add_ps(one, e)));
+    }
+    for (; i < n; ++i) x[i] = silu(x[i]);
+#elif CTTS_WASM_SIMD
+    const v128_t one = wasm_f32x4_splat(1.0f);
+    const v128_t zero = wasm_f32x4_splat(0.0f);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        v128_t v = wasm_v128_load(x + i);
+        v128_t e = fast_expf_wasm(wasm_f32x4_sub(zero, v));
+        wasm_v128_store(x + i, wasm_f32x4_div(v, wasm_f32x4_add(one, e)));
     }
     for (; i < n; ++i) x[i] = silu(x[i]);
 #else
@@ -286,24 +404,33 @@ inline void swiglu_vec(float* dst, const float* row, int ff) {
         _mm256_storeu_ps(dst + d, _mm256_mul_ps(s, u));
     }
     for (; d < ff; ++d) dst[d] = silu(row[d]) * row[d + ff];
+#elif CTTS_WASM_SIMD
+    const v128_t one = wasm_f32x4_splat(1.0f);
+    const v128_t zero = wasm_f32x4_splat(0.0f);
+    int d = 0;
+    for (; d + 4 <= ff; d += 4) {
+        v128_t g = wasm_v128_load(row + d);
+        v128_t u = wasm_v128_load(row + ff + d);
+        v128_t e = fast_expf_wasm(wasm_f32x4_sub(zero, g));
+        v128_t s = wasm_f32x4_div(g, wasm_f32x4_add(one, e));
+        wasm_v128_store(dst + d, wasm_f32x4_mul(s, u));
+    }
+    for (; d < ff; ++d) dst[d] = silu(row[d]) * row[d + ff];
 #else
     for (int d = 0; d < ff; ++d) dst[d] = silu(row[d]) * row[d + ff];
 #endif
 }
 
-inline float hsum256(__m256 v) {
 #if CTTS_AVX2
+inline float hsum256(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);
     __m128 s = _mm_add_ps(lo, hi);
     s = _mm_add_ps(s, _mm_movehl_ps(s, s));
     s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
     return _mm_cvtss_f32(s);
-#else
-    (void)v;
-    return 0.0f;
-#endif
 }
+#endif
 
 inline float dot_f32(const float* a, const float* b, int n) {
 #if CTTS_AVX2
@@ -315,10 +442,103 @@ inline float dot_f32(const float* a, const float* b, int n) {
     float sum = hsum256(acc);
     for (; i < n; ++i) sum += a[i] * b[i];
     return sum;
+#elif CTTS_WASM_SIMD
+    v128_t acc0 = wasm_f32x4_splat(0.0f), acc1 = wasm_f32x4_splat(0.0f);
+    v128_t acc2 = wasm_f32x4_splat(0.0f), acc3 = wasm_f32x4_splat(0.0f);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        acc0 = wasm_f32x4_add(acc0, wasm_f32x4_mul(wasm_v128_load(a + i), wasm_v128_load(b + i)));
+        acc1 = wasm_f32x4_add(acc1, wasm_f32x4_mul(wasm_v128_load(a + i + 4), wasm_v128_load(b + i + 4)));
+        acc2 = wasm_f32x4_add(acc2, wasm_f32x4_mul(wasm_v128_load(a + i + 8), wasm_v128_load(b + i + 8)));
+        acc3 = wasm_f32x4_add(acc3, wasm_f32x4_mul(wasm_v128_load(a + i + 12), wasm_v128_load(b + i + 12)));
+    }
+    for (; i + 4 <= n; i += 4) {
+        acc0 = wasm_f32x4_add(acc0, wasm_f32x4_mul(wasm_v128_load(a + i), wasm_v128_load(b + i)));
+    }
+    float sum = hsum128(wasm_f32x4_add(wasm_f32x4_add(acc0, acc1), wasm_f32x4_add(acc2, acc3)));
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
 #else
     float sum = 0.0f;
     for (int i = 0; i < n; ++i) sum += a[i] * b[i];
     return sum;
+#endif
+}
+
+// In-place softmax exp: scores[i] = exp(scores[i] - max_s); returns sum.
+inline float softmax_exp(float* scores, int n, float max_s) {
+#if CTTS_AVX2
+    const __m256 vmax = _mm256_set1_ps(max_s);
+    __m256 vsum = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 e = fast_expf_avx2(_mm256_sub_ps(_mm256_loadu_ps(scores + i), vmax));
+        _mm256_storeu_ps(scores + i, e);
+        vsum = _mm256_add_ps(vsum, e);
+    }
+    float sum = hsum256(vsum);
+    for (; i < n; ++i) { float e = fast_expf(scores[i] - max_s); scores[i] = e; sum += e; }
+    return sum;
+#elif CTTS_WASM_SIMD
+    const v128_t vmax = wasm_f32x4_splat(max_s);
+    v128_t vsum = wasm_f32x4_splat(0.0f);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        v128_t e = fast_expf_wasm(wasm_f32x4_sub(wasm_v128_load(scores + i), vmax));
+        wasm_v128_store(scores + i, e);
+        vsum = wasm_f32x4_add(vsum, e);
+    }
+    float sum = hsum128(vsum);
+    for (; i < n; ++i) { float e = fast_expf(scores[i] - max_s); scores[i] = e; sum += e; }
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) { float e = fast_expf(scores[i] - max_s); scores[i] = e; sum += e; }
+    return sum;
+#endif
+}
+
+// y[d] += a * v[d]
+inline void axpy_row(float* y, const float* v, float a, int n) {
+#if CTTS_AVX2
+    const __m256 va = _mm256_set1_ps(a);
+    int d = 0;
+    for (; d + 8 <= n; d += 8) {
+        _mm256_storeu_ps(y + d, _mm256_fmadd_ps(va, _mm256_loadu_ps(v + d), _mm256_loadu_ps(y + d)));
+    }
+    for (; d < n; ++d) y[d] += a * v[d];
+#elif CTTS_WASM_SIMD
+    const v128_t va = wasm_f32x4_splat(a);
+    int d = 0;
+    for (; d + 4 <= n; d += 4) {
+        wasm_v128_store(y + d, wasm_f32x4_add(wasm_v128_load(y + d),
+            wasm_f32x4_mul(va, wasm_v128_load(v + d))));
+    }
+    for (; d < n; ++d) y[d] += a * v[d];
+#else
+    for (int d = 0; d < n; ++d) y[d] += a * v[d];
+#endif
+}
+
+// dst[d] = src[d] + a * v[d]
+inline void proj_row(float* dst, const float* src, const float* v, float a, int n) {
+#if CTTS_AVX2
+    const __m256 va = _mm256_set1_ps(a);
+    int d = 0;
+    for (; d + 8 <= n; d += 8) {
+        _mm256_storeu_ps(dst + d, _mm256_fmadd_ps(va, _mm256_loadu_ps(v + d), _mm256_loadu_ps(src + d)));
+    }
+    for (; d < n; ++d) dst[d] = src[d] + a * v[d];
+#elif CTTS_WASM_SIMD
+    const v128_t va = wasm_f32x4_splat(a);
+    int d = 0;
+    for (; d + 4 <= n; d += 4) {
+        wasm_v128_store(dst + d, wasm_f32x4_add(wasm_v128_load(src + d),
+            wasm_f32x4_mul(va, wasm_v128_load(v + d))));
+    }
+    for (; d < n; ++d) dst[d] = src[d] + a * v[d];
+#else
+    for (int d = 0; d < n; ++d) dst[d] = src[d] + a * v[d];
 #endif
 }
 
@@ -409,6 +629,98 @@ inline void linear_f32(const float* x, int T, int in_dim,
             }
         }
     }
+#elif CTTS_WASM_SIMD
+    // 4x4 register-blocked SGEMM over SIMD128 (x8 loads feed 16 accumulators).
+    const int O_BLK = 16;
+    const v128_t zero = wasm_f32x4_splat(0.0f);
+    for (int ob = 0; ob < out_dim; ob += O_BLK) {
+        const int o_end = std::min(out_dim, ob + O_BLK);
+        int t = 0;
+        for (; t + 4 <= T; t += 4) {
+            const float* x0 = x + (t + 0) * in_dim;
+            const float* x1 = x + (t + 1) * in_dim;
+            const float* x2 = x + (t + 2) * in_dim;
+            const float* x3 = x + (t + 3) * in_dim;
+            float* y0 = y + (t + 0) * out_dim;
+            float* y1 = y + (t + 1) * out_dim;
+            float* y2 = y + (t + 2) * out_dim;
+            float* y3 = y + (t + 3) * out_dim;
+            int o = ob;
+            for (; o + 4 <= o_end; o += 4) {
+                const float* w0 = w + (o + 0) * in_dim;
+                const float* w1 = w + (o + 1) * in_dim;
+                const float* w2 = w + (o + 2) * in_dim;
+                const float* w3 = w + (o + 3) * in_dim;
+                v128_t a00 = zero, a01 = zero, a02 = zero, a03 = zero;
+                v128_t a10 = zero, a11 = zero, a12 = zero, a13 = zero;
+                v128_t a20 = zero, a21 = zero, a22 = zero, a23 = zero;
+                v128_t a30 = zero, a31 = zero, a32 = zero, a33 = zero;
+                int k = 0;
+                for (; k + 4 <= in_dim; k += 4) {
+                    v128_t vx0 = wasm_v128_load(x0 + k);
+                    v128_t vx1 = wasm_v128_load(x1 + k);
+                    v128_t vx2 = wasm_v128_load(x2 + k);
+                    v128_t vx3 = wasm_v128_load(x3 + k);
+                    v128_t vw0 = wasm_v128_load(w0 + k);
+                    v128_t vw1 = wasm_v128_load(w1 + k);
+                    v128_t vw2 = wasm_v128_load(w2 + k);
+                    v128_t vw3 = wasm_v128_load(w3 + k);
+                    a00 = wasm_f32x4_add(a00, wasm_f32x4_mul(vx0, vw0));
+                    a01 = wasm_f32x4_add(a01, wasm_f32x4_mul(vx0, vw1));
+                    a02 = wasm_f32x4_add(a02, wasm_f32x4_mul(vx0, vw2));
+                    a03 = wasm_f32x4_add(a03, wasm_f32x4_mul(vx0, vw3));
+                    a10 = wasm_f32x4_add(a10, wasm_f32x4_mul(vx1, vw0));
+                    a11 = wasm_f32x4_add(a11, wasm_f32x4_mul(vx1, vw1));
+                    a12 = wasm_f32x4_add(a12, wasm_f32x4_mul(vx1, vw2));
+                    a13 = wasm_f32x4_add(a13, wasm_f32x4_mul(vx1, vw3));
+                    a20 = wasm_f32x4_add(a20, wasm_f32x4_mul(vx2, vw0));
+                    a21 = wasm_f32x4_add(a21, wasm_f32x4_mul(vx2, vw1));
+                    a22 = wasm_f32x4_add(a22, wasm_f32x4_mul(vx2, vw2));
+                    a23 = wasm_f32x4_add(a23, wasm_f32x4_mul(vx2, vw3));
+                    a30 = wasm_f32x4_add(a30, wasm_f32x4_mul(vx3, vw0));
+                    a31 = wasm_f32x4_add(a31, wasm_f32x4_mul(vx3, vw1));
+                    a32 = wasm_f32x4_add(a32, wasm_f32x4_mul(vx3, vw2));
+                    a33 = wasm_f32x4_add(a33, wasm_f32x4_mul(vx3, vw3));
+                }
+                float b0 = b ? b[o + 0] : 0.0f, b1 = b ? b[o + 1] : 0.0f;
+                float b2 = b ? b[o + 2] : 0.0f, b3 = b ? b[o + 3] : 0.0f;
+                float s00 = hsum128(a00) + b0, s01 = hsum128(a01) + b1;
+                float s02 = hsum128(a02) + b2, s03 = hsum128(a03) + b3;
+                float s10 = hsum128(a10) + b0, s11 = hsum128(a11) + b1;
+                float s12 = hsum128(a12) + b2, s13 = hsum128(a13) + b3;
+                float s20 = hsum128(a20) + b0, s21 = hsum128(a21) + b1;
+                float s22 = hsum128(a22) + b2, s23 = hsum128(a23) + b3;
+                float s30 = hsum128(a30) + b0, s31 = hsum128(a31) + b1;
+                float s32 = hsum128(a32) + b2, s33 = hsum128(a33) + b3;
+                for (; k < in_dim; ++k) {
+                    float vw0 = w0[k], vw1 = w1[k], vw2 = w2[k], vw3 = w3[k];
+                    s00 += x0[k] * vw0; s01 += x0[k] * vw1; s02 += x0[k] * vw2; s03 += x0[k] * vw3;
+                    s10 += x1[k] * vw0; s11 += x1[k] * vw1; s12 += x1[k] * vw2; s13 += x1[k] * vw3;
+                    s20 += x2[k] * vw0; s21 += x2[k] * vw1; s22 += x2[k] * vw2; s23 += x2[k] * vw3;
+                    s30 += x3[k] * vw0; s31 += x3[k] * vw1; s32 += x3[k] * vw2; s33 += x3[k] * vw3;
+                }
+                y0[o + 0] = s00; y0[o + 1] = s01; y0[o + 2] = s02; y0[o + 3] = s03;
+                y1[o + 0] = s10; y1[o + 1] = s11; y1[o + 2] = s12; y1[o + 3] = s13;
+                y2[o + 0] = s20; y2[o + 1] = s21; y2[o + 2] = s22; y2[o + 3] = s23;
+                y3[o + 0] = s30; y3[o + 1] = s31; y3[o + 2] = s32; y3[o + 3] = s33;
+            }
+            for (; o < o_end; ++o) {
+                const float* wo = w + o * in_dim;
+                float bv = b ? b[o] : 0.0f;
+                y0[o] = bv + dot_f32(x0, wo, in_dim);
+                y1[o] = bv + dot_f32(x1, wo, in_dim);
+                y2[o] = bv + dot_f32(x2, wo, in_dim);
+                y3[o] = bv + dot_f32(x3, wo, in_dim);
+            }
+        }
+        for (; t < T; ++t) {
+            const float* xt = x + t * in_dim;
+            float* yt = y + t * out_dim;
+            for (int o = ob; o < o_end; ++o) {
+                yt[o] = (b ? b[o] : 0.0f) + dot_f32(xt, w + o * in_dim, in_dim);
+            }
+        }
+    }
 #else
     for (int t = 0; t < T; ++t) {
         const float* xt = x + t * in_dim;
@@ -438,6 +750,12 @@ inline int32_t hsum256_i32(__m256i v) {
 inline void linear_tensor_slice(const float* x, int T, int in_dim,
                                 const Tensor& W, const float* b, int out_dim,
                                 float* y) {
+#if !CTTS_AVX2 && !CTTS_WASM_SIMD
+    if (W.dtype == 1 && !W.data.empty()) {  // dequantized at load; skip dead quantize loop below
+        linear_f32(x, T, in_dim, W.data.data(), b, out_dim, y);
+        return;
+    }
+#endif
     if (W.dtype == 1 && !W.qdata.empty() && in_dim >= 32) {
         // Dynamic per-row activation quantization into a zero-alloc scratch buffer!
         static thread_local std::vector<uint8_t> x_u8;
@@ -467,12 +785,122 @@ inline void linear_tensor_slice(const float* x, int T, int in_dim,
             float inv_sc = 1.0f / sc;
             x_sc[t] = sc;
             uint8_t* dst = x_u8.data() + static_cast<size_t>(t) * pad_k;
+#if CTTS_AVX2
+            {   // Vectorized round-to-nearest quantize (cvtps matches lrintf
+                // MXCSR rounding); offset by 128, packus saturates to [0,255].
+                const __m256 vinv = _mm256_set1_ps(inv_sc);
+                const __m256i v128 = _mm256_set1_epi32(128);
+                int k = 0;
+                for (; k + 8 <= in_dim; k += 8) {
+                    __m256i q = _mm256_add_epi32(
+                        _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xt + k), vinv)), v128);
+                    __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
+                    _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + k), _mm_packus_epi16(p16, p16));
+                }
+                for (; k < in_dim; ++k) {
+                    int q = static_cast<int>(std::lrintf(xt[k] * inv_sc)) + 128;
+                    dst[k] = static_cast<uint8_t>(q < 1 ? 1 : (q > 255 ? 255 : q));
+                }
+            }
+#else
             for (int k = 0; k < in_dim; ++k) {
                 int q = static_cast<int>(std::lrintf(xt[k] * inv_sc)) + 128;
                 dst[k] = static_cast<uint8_t>(q < 1 ? 1 : (q > 255 ? 255 : q));
             }
+#endif
             for (int k = in_dim; k < pad_k; ++k) dst[k] = 128;
         }
+
+#if CTTS_WASM_SIMD
+        // Wasm int8 GEMM: same identity as the AVX2 maddubs path, via
+        // widening u8/i8 to i16x8 + i32x4 dot (16 MACs per dot).
+        {
+            auto dot16 = [](const uint8_t* xp, const int8_t* wp, v128_t acc) -> v128_t {
+                v128_t xv = wasm_v128_load(xp);
+                v128_t wv = wasm_v128_load(wp);
+                v128_t lo = wasm_i32x4_dot_i16x8(wasm_u16x8_extend_low_u8x16(xv), wasm_i16x8_extend_low_i8x16(wv));
+                v128_t hi = wasm_i32x4_dot_i16x8(wasm_u16x8_extend_high_u8x16(xv), wasm_i16x8_extend_high_i8x16(wv));
+                return wasm_i32x4_add(acc, wasm_i32x4_add(lo, hi));
+            };
+            auto hsum_i32 = [](v128_t v) {
+                int32_t s[4];
+                wasm_v128_store(s, v);
+                return (s[0] + s[1]) + (s[2] + s[3]);
+            };
+            const int w_stride = static_cast<int>(W.pad_cols);
+            const int O_BLK = 16;
+            const v128_t izero = wasm_i32x4_splat(0);
+            for (int ob = 0; ob < out_dim; ob += O_BLK) {
+                int o_end = std::min(out_dim, ob + O_BLK);
+                int t = 0;
+                for (; t + 4 <= T; t += 4) {
+                    const uint8_t* x0 = x_u8.data() + (t + 0) * pad_k;
+                    const uint8_t* x1 = x_u8.data() + (t + 1) * pad_k;
+                    const uint8_t* x2 = x_u8.data() + (t + 2) * pad_k;
+                    const uint8_t* x3 = x_u8.data() + (t + 3) * pad_k;
+                    float s0 = x_sc[t + 0], s1 = x_sc[t + 1], s2 = x_sc[t + 2], s3 = x_sc[t + 3];
+                    float* y0 = y + (t + 0) * out_dim;
+                    float* y1 = y + (t + 1) * out_dim;
+                    float* y2 = y + (t + 2) * out_dim;
+                    float* y3 = y + (t + 3) * out_dim;
+                    int o = ob;
+                    for (; o + 2 <= o_end; o += 2) {
+                        const int8_t* w0 = W.qdata.data() + (o + 0) * w_stride;
+                        const int8_t* w1 = W.qdata.data() + (o + 1) * w_stride;
+                        v128_t a00 = izero, a01 = izero, a10 = izero, a11 = izero;
+                        v128_t a20 = izero, a21 = izero, a30 = izero, a31 = izero;
+                        for (int k = 0; k < pad_k; k += 16) {
+                            a00 = dot16(x0 + k, w0 + k, a00);
+                            a01 = dot16(x0 + k, w1 + k, a01);
+                            a10 = dot16(x1 + k, w0 + k, a10);
+                            a11 = dot16(x1 + k, w1 + k, a11);
+                            a20 = dot16(x2 + k, w0 + k, a20);
+                            a21 = dot16(x2 + k, w1 + k, a21);
+                            a30 = dot16(x3 + k, w0 + k, a30);
+                            a31 = dot16(x3 + k, w1 + k, a31);
+                        }
+                        float ws0 = W.qscales[o + 0], ws1 = W.qscales[o + 1];
+                        float b0 = b ? b[o + 0] : 0.0f, b1 = b ? b[o + 1] : 0.0f;
+                        y0[o + 0] = b0 + (hsum_i32(a00) - W.qrow_sum[o + 0]) * s0 * ws0;
+                        y0[o + 1] = b1 + (hsum_i32(a01) - W.qrow_sum[o + 1]) * s0 * ws1;
+                        y1[o + 0] = b0 + (hsum_i32(a10) - W.qrow_sum[o + 0]) * s1 * ws0;
+                        y1[o + 1] = b1 + (hsum_i32(a11) - W.qrow_sum[o + 1]) * s1 * ws1;
+                        y2[o + 0] = b0 + (hsum_i32(a20) - W.qrow_sum[o + 0]) * s2 * ws0;
+                        y2[o + 1] = b1 + (hsum_i32(a21) - W.qrow_sum[o + 1]) * s2 * ws1;
+                        y3[o + 0] = b0 + (hsum_i32(a30) - W.qrow_sum[o + 0]) * s3 * ws0;
+                        y3[o + 1] = b1 + (hsum_i32(a31) - W.qrow_sum[o + 1]) * s3 * ws1;
+                    }
+                    for (; o < o_end; ++o) {
+                        const int8_t* wo = W.qdata.data() + o * w_stride;
+                        v128_t a0 = izero, a1 = izero, a2 = izero, a3 = izero;
+                        for (int k = 0; k < pad_k; k += 16) {
+                            a0 = dot16(x0 + k, wo + k, a0);
+                            a1 = dot16(x1 + k, wo + k, a1);
+                            a2 = dot16(x2 + k, wo + k, a2);
+                            a3 = dot16(x3 + k, wo + k, a3);
+                        }
+                        float ws = W.qscales[o], bv = b ? b[o] : 0.0f;
+                        y0[o] = bv + (hsum_i32(a0) - W.qrow_sum[o]) * s0 * ws;
+                        y1[o] = bv + (hsum_i32(a1) - W.qrow_sum[o]) * s1 * ws;
+                        y2[o] = bv + (hsum_i32(a2) - W.qrow_sum[o]) * s2 * ws;
+                        y3[o] = bv + (hsum_i32(a3) - W.qrow_sum[o]) * s3 * ws;
+                    }
+                }
+                for (; t < T; ++t) {
+                    const uint8_t* xt = x_u8.data() + t * pad_k;
+                    float ts = x_sc[t];
+                    float* yt = y + t * out_dim;
+                    for (int o = ob; o < o_end; ++o) {
+                        const int8_t* wo = W.qdata.data() + o * w_stride;
+                        v128_t acc = izero;
+                        for (int k = 0; k < pad_k; k += 16) acc = dot16(xt + k, wo + k, acc);
+                        yt[o] = (b ? b[o] : 0.0f) + (hsum_i32(acc) - W.qrow_sum[o]) * ts * W.qscales[o];
+                    }
+                }
+            }
+            return;
+        }
+#endif
 
 #if CTTS_AVX2 && (defined(__x86_64__) || defined(_M_X64))
         // W.qdata is [out_dim, pad_k] zero-padded to 32-byte rows; x_u8 is padded with 128.
@@ -618,6 +1046,30 @@ inline void layernorm_f32(const float* x, int T, int dim,
             _mm256_storeu_ps(yt + d, _mm256_fmadd_ps(xn, _mm256_loadu_ps(w + d), _mm256_loadu_ps(b + d)));
         }
         for (; d < dim; ++d) yt[d] = (xt[d] - mean) * rstd * w[d] + b[d];
+#elif CTTS_WASM_SIMD
+        v128_t vsum = wasm_f32x4_splat(0.0f);
+        int d = 0;
+        for (; d + 4 <= dim; d += 4) vsum = wasm_f32x4_add(vsum, wasm_v128_load(xt + d));
+        float mean = hsum128(vsum);
+        for (; d < dim; ++d) mean += xt[d];
+        mean *= inv;
+        v128_t vmean = wasm_f32x4_splat(mean);
+        v128_t vvar = wasm_f32x4_splat(0.0f);
+        d = 0;
+        for (; d + 4 <= dim; d += 4) {
+            v128_t c = wasm_f32x4_sub(wasm_v128_load(xt + d), vmean);
+            vvar = wasm_f32x4_add(vvar, wasm_f32x4_mul(c, c));
+        }
+        float var = hsum128(vvar);
+        for (; d < dim; ++d) { float c = xt[d] - mean; var += c * c; }
+        float rstd = 1.0f / std::sqrt(var * inv + eps);
+        v128_t vrstd = wasm_f32x4_splat(rstd);
+        d = 0;
+        for (; d + 4 <= dim; d += 4) {
+            v128_t xn = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(xt + d), vmean), vrstd);
+            wasm_v128_store(yt + d, wasm_f32x4_add(wasm_f32x4_mul(xn, wasm_v128_load(w + d)), wasm_v128_load(b + d)));
+        }
+        for (; d < dim; ++d) yt[d] = (xt[d] - mean) * rstd * w[d] + b[d];
 #else
         float mean = 0.0f;
         for (int d = 0; d < dim; ++d) mean += xt[d];
@@ -632,6 +1084,98 @@ inline void layernorm_f32(const float* x, int T, int dim,
             yt[d] = (xt[d] - mean) * rstd * w[d] + b[d];
         }
 #endif
+    }
+}
+
+// Fused: y = layernorm(x + loop_emb) * (1 + sc) + sh  (saves 2 full T*dim passes + h_tmp buffer)
+inline void add_layernorm_film_f32(const float* x, const float* loop_emb, int T, int dim,
+                                   const float* w, const float* b,
+                                   const float* sc, const float* sh,
+                                   float eps, float* y) {
+    float eff_w[256], eff_b[256], row_tmp[256];
+    const bool use_fold = (dim <= 256);
+    if (use_fold && sc && sh) {
+        for (int d = 0; d < dim; ++d) {
+            float g = 1.0f + sc[d];
+            eff_w[d] = w[d] * g;
+            eff_b[d] = b[d] * g + sh[d];
+        }
+    }
+    const float* fw = (use_fold && sc && sh) ? eff_w : w;
+    const float* fb = (use_fold && sc && sh) ? eff_b : b;
+    const float inv = 1.0f / static_cast<float>(dim);
+    for (int t = 0; t < T; ++t) {
+        const float* xt = x + t * dim;
+        float* yt = y + t * dim;
+        float* rt = use_fold ? row_tmp : yt;
+#if CTTS_AVX2
+        __m256 vsum = _mm256_setzero_ps();
+        int d = 0;
+        for (; d + 8 <= dim; d += 8) {
+            __m256 s = _mm256_add_ps(_mm256_loadu_ps(xt + d), _mm256_loadu_ps(loop_emb + d));
+            _mm256_storeu_ps(rt + d, s);
+            vsum = _mm256_add_ps(vsum, s);
+        }
+        float mean = hsum256(vsum);
+        for (; d < dim; ++d) { float s = xt[d] + loop_emb[d]; rt[d] = s; mean += s; }
+        mean *= inv;
+        __m256 vmean = _mm256_set1_ps(mean);
+        __m256 vvar = _mm256_setzero_ps();
+        d = 0;
+        for (; d + 8 <= dim; d += 8) {
+            __m256 c = _mm256_sub_ps(_mm256_loadu_ps(rt + d), vmean);
+            vvar = _mm256_fmadd_ps(c, c, vvar);
+        }
+        float var = hsum256(vvar);
+        for (; d < dim; ++d) { float c = rt[d] - mean; var += c * c; }
+        float rstd = 1.0f / std::sqrt(var * inv + eps);
+        __m256 vrstd = _mm256_set1_ps(rstd);
+        d = 0;
+        for (; d + 8 <= dim; d += 8) {
+            __m256 xn = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(rt + d), vmean), vrstd);
+            _mm256_storeu_ps(yt + d, _mm256_fmadd_ps(xn, _mm256_loadu_ps(fw + d), _mm256_loadu_ps(fb + d)));
+        }
+        for (; d < dim; ++d) yt[d] = (rt[d] - mean) * rstd * fw[d] + fb[d];
+#elif CTTS_WASM_SIMD
+        v128_t vsum = wasm_f32x4_splat(0.0f);
+        int d = 0;
+        for (; d + 4 <= dim; d += 4) {
+            v128_t s = wasm_f32x4_add(wasm_v128_load(xt + d), wasm_v128_load(loop_emb + d));
+            wasm_v128_store(rt + d, s);
+            vsum = wasm_f32x4_add(vsum, s);
+        }
+        float mean = hsum128(vsum);
+        for (; d < dim; ++d) { float s = xt[d] + loop_emb[d]; rt[d] = s; mean += s; }
+        mean *= inv;
+        v128_t vmean = wasm_f32x4_splat(mean);
+        v128_t vvar = wasm_f32x4_splat(0.0f);
+        d = 0;
+        for (; d + 4 <= dim; d += 4) {
+            v128_t c = wasm_f32x4_sub(wasm_v128_load(rt + d), vmean);
+            vvar = wasm_f32x4_add(vvar, wasm_f32x4_mul(c, c));
+        }
+        float var = hsum128(vvar);
+        for (; d < dim; ++d) { float c = rt[d] - mean; var += c * c; }
+        float rstd = 1.0f / std::sqrt(var * inv + eps);
+        v128_t vrstd = wasm_f32x4_splat(rstd);
+        d = 0;
+        for (; d + 4 <= dim; d += 4) {
+            v128_t xn = wasm_f32x4_mul(wasm_f32x4_sub(wasm_v128_load(rt + d), vmean), vrstd);
+            wasm_v128_store(yt + d, wasm_f32x4_add(wasm_f32x4_mul(xn, wasm_v128_load(fw + d)), wasm_v128_load(fb + d)));
+        }
+        for (; d < dim; ++d) yt[d] = (rt[d] - mean) * rstd * fw[d] + fb[d];
+#else
+        float mean = 0.0f;
+        for (int d = 0; d < dim; ++d) { float s = xt[d] + loop_emb[d]; rt[d] = s; mean += s; }
+        mean *= inv;
+        float var = 0.0f;
+        for (int d = 0; d < dim; ++d) { float c = rt[d] - mean; var += c * c; }
+        float rstd = 1.0f / std::sqrt(var * inv + eps);
+        for (int d = 0; d < dim; ++d) yt[d] = (rt[d] - mean) * rstd * fw[d] + fb[d];
+#endif
+        if (!use_fold && sc && sh) {
+            for (int d = 0; d < dim; ++d) yt[d] = yt[d] * (1.0f + sc[d]) + sh[d];
+        }
     }
 }
 
@@ -820,7 +1364,9 @@ bool Engine::load_model_memory(const uint8_t* buf, size_t size, std::string* err
             t.qrow_sum.resize(rows);
             std::memcpy(t.qscales.data(), ptr, rows * sizeof(float));
             const int8_t* src_q = reinterpret_cast<const int8_t*>(ptr + rows * sizeof(float));
-            const bool need_f32 = (cols < 32) || (e.name == "voc.tilt_head.weight");
+            // Without AVX2 (Wasm/ARM) there is no int8 GEMM kernel, so dequantize
+            // into W.data here or linear_f32 would read an empty tensor.
+            const bool need_f32 = (cols < 32) || (e.name == "voc.tilt_head.weight") || !CTTS_AVX2;
             if (need_f32) t.data.resize(numel);
             for (uint32_t r = 0; r < rows; ++r) {
                 const int8_t* qr = src_q + r * cols;
@@ -885,6 +1431,20 @@ bool Engine::load_model_memory(const uint8_t* buf, size_t size, std::string* err
 }
 
 void Engine::init_dsp_buffers() {
+#if CTTS_WASM_SIMD || CTTS_AVX2
+    {   // Transpose dwconv [vd][7] -> [block][7][vd] so the inner loop over
+        // channels is contiguous on both sides (was stride-7 weight loads).
+        const int vd = static_cast<int>(hdr_.voc_dim);
+        dwconv_t_.assign(static_cast<size_t>(4 * 7 * vd), 0.0f);
+        for (int bi = 0; bi < 4; ++bi) {
+            const Tensor* dw = get("voc.blocks." + std::to_string(bi) + ".dwconv.weight");
+            if (!dw) continue;
+            for (int c = 0; c < vd; ++c)
+                for (int k = 0; k < 7; ++k)
+                    dwconv_t_[(bi * 7 + k) * vd + c] = dw->data[c * 7 + k];
+        }
+    }
+#endif
     w_sqrt_.assign(WIN_OUT, 1.0f);
     for (int i = 0; i < OLA_TAIL; ++i) {
         float ramp = 0.5f * (1.0f - std::cos(static_cast<float>(PI) * (i + 0.5f) / OLA_TAIL));
@@ -1098,17 +1658,9 @@ void Engine::run_block(const std::string& prefix,
 
     for (int li = 0; li < loops; ++li) {
         const float* le = loop_emb + li * dim;
-        for (int t = 0; t < seq_len; ++t)
-            for (int d = 0; d < dim; ++d) h_tmp[t * dim + d] = out[t * dim + d] + le[d];
-        layernorm_f32(h_tmp.data(), seq_len, dim, n1w, n1b, 1e-5f, h_in.data());
-        if (film) {
-            const float* sc = film + (li * 2) * dim;
-            const float* sh = film + (li * 2 + 1) * dim;
-            for (int t = 0; t < seq_len; ++t) {
-                float* p = h_in.data() + t * dim;
-                for (int d = 0; d < dim; ++d) p[d] = p[d] * (1.0f + sc[d]) + sh[d];
-            }
-        }
+        const float* sc = film ? (film + (li * 2) * dim) : nullptr;
+        const float* sh = film ? (film + (li * 2 + 1) * dim) : nullptr;
+        add_layernorm_film_f32(out.data(), le, seq_len, dim, n1w, n1b, sc, sh, 1e-5f, h_in.data());
         linear_tensor(h_in.data(), seq_len, dim, qkvW, qkvb, 3 * dim, qkv.data());
         for (int t = 0; t < seq_len; ++t) {
             const float* row = qkv.data() + t * 3 * dim;
@@ -1157,23 +1709,15 @@ void Engine::run_block(const std::string& prefix,
                         t_scores[sinks + (kp - k0)] = sc;
                         if (sc > max_s) max_s = sc;
                     }
-                    float sum_e = 0.0f;
-                    for (int i = 0; i < n_keys; ++i) {
-                        float e = fast_expf(t_scores[i] - max_s);
-                        t_scores[i] = e;
-                        sum_e += e;
-                    }
+                    float sum_e = softmax_exp(t_scores.data(), n_keys, max_s);
                     float inv_e = 1.0f / sum_e;
                     std::fill(t_attn_y.begin(), t_attn_y.end(), 0.0f);
                     for (int s = 0; s < sinks; ++s) {
-                        float a = t_scores[s] * inv_e;
-                        const float* svp = svh + s * hd;
-                        for (int d = 0; d < hd; ++d) t_attn_y[d] += a * svp[d];
+                        axpy_row(t_attn_y.data(), svh + s * hd, t_scores[s] * inv_e, hd);
                     }
                     for (int kp = k0; kp < k1; ++kp) {
-                        float a = t_scores[sinks + (kp - k0)] * inv_e;
-                        const float* vp = v_ptr + (kp * heads + h) * hd;
-                        for (int d = 0; d < hd; ++d) t_attn_y[d] += a * vp[d];
+                        axpy_row(t_attn_y.data(), v_ptr + (kp * heads + h) * hd,
+                                 t_scores[sinks + (kp - k0)] * inv_e, hd);
                     }
                     const float* vt = v_ptr + (t * heads + h) * hd;
                     float vv = dot_f32(vt, vt, hd);
@@ -1181,7 +1725,7 @@ void Engine::run_block(const std::string& prefix,
                     float s_norm = std::sqrt(vv) + 1e-6f;
                     float coef = yv / (s_norm * s_norm);
                     float* zdst = z_ptr + (t * heads + h) * hd;
-                    for (int d = 0; d < hd; ++d) zdst[d] = t_attn_y[d] - coef * vt[d];
+                    proj_row(zdst, t_attn_y.data(), vt, -coef, hd);
                 }
             }
         };
@@ -1259,17 +1803,9 @@ void Engine::run_block_step(const std::string& prefix,
 
     for (int li = 0; li < loops; ++li) {
         const float* le = loop_emb + li * dim;
-        for (int t = 0; t < chunk_len; ++t)
-            for (int d = 0; d < dim; ++d) h_tmp[t * dim + d] = out[t * dim + d] + le[d];
-        layernorm_f32(h_tmp.data(), chunk_len, dim, n1w, n1b, 1e-5f, h_in.data());
-        if (film) {
-            const float* sc = film + (li * 2) * dim;
-            const float* sh = film + (li * 2 + 1) * dim;
-            for (int t = 0; t < chunk_len; ++t) {
-                float* p = h_in.data() + t * dim;
-                for (int d = 0; d < dim; ++d) p[d] = p[d] * (1.0f + sc[d]) + sh[d];
-            }
-        }
+        const float* sc = film ? (film + (li * 2) * dim) : nullptr;
+        const float* sh = film ? (film + (li * 2 + 1) * dim) : nullptr;
+        add_layernorm_film_f32(out.data(), le, chunk_len, dim, n1w, n1b, sc, sh, 1e-5f, h_in.data());
         linear_tensor(h_in.data(), chunk_len, dim, qkvW, qkvb, 3 * dim, qkv.data());
         for (int t = 0; t < chunk_len; ++t) {
             const float* row = qkv.data() + t * 3 * dim;
@@ -1328,30 +1864,19 @@ void Engine::run_block_step(const std::string& prefix,
                     if (sc > max_s) max_s = sc;
                 }
                 int n_keys = si;
-                float sum_e = 0.0f;
-                for (int i = 0; i < n_keys; ++i) {
-                    float e = fast_expf(scores[i] - max_s);
-                    scores[i] = e;
-                    sum_e += e;
-                }
+                float sum_e = softmax_exp(scores.data(), n_keys, max_s);
                 float inv_e = 1.0f / sum_e;
                 std::fill(attn_y.begin(), attn_y.end(), 0.0f);
                 si = 0;
                 for (int s = 0; s < sinks; ++s, ++si) {
-                    float a = scores[si] * inv_e;
-                    const float* svp = svh + s * hd;
-                    for (int d = 0; d < hd; ++d) attn_y[d] += a * svp[d];
+                    axpy_row(attn_y.data(), svh + s * hd, scores[si] * inv_e, hd);
                 }
                 for (int ci = c0; ci < c1; ++ci, ++si) {
                     int slot = (wp - cached + ci + window * 2) % window;
-                    float a = scores[si] * inv_e;
-                    const float* vp = vc_base + slot * dim + h * hd;
-                    for (int d = 0; d < hd; ++d) attn_y[d] += a * vp[d];
+                    axpy_row(attn_y.data(), vc_base + slot * dim + h * hd, scores[si] * inv_e, hd);
                 }
                 for (int ki = k0; ki < k1; ++ki, ++si) {
-                    float a = scores[si] * inv_e;
-                    const float* vp = v.data() + (ki * heads + h) * hd;
-                    for (int d = 0; d < hd; ++d) attn_y[d] += a * vp[d];
+                    axpy_row(attn_y.data(), v.data() + (ki * heads + h) * hd, scores[si] * inv_e, hd);
                 }
                 const float* vt = v.data() + (t * heads + h) * hd;
                 float vv = dot_f32(vt, vt, hd);
@@ -1359,7 +1884,7 @@ void Engine::run_block_step(const std::string& prefix,
                 float s_norm = std::sqrt(vv) + 1e-6f;
                 float coef = yv / (s_norm * s_norm);
                 float* zdst = z_buf.data() + (t * heads + h) * hd;
-                for (int d = 0; d < hd; ++d) zdst[d] = attn_y[d] - coef * vt[d];
+                proj_row(zdst, attn_y.data(), vt, -coef, hd);
             }
         }
 
@@ -1479,6 +2004,45 @@ void Engine::run_vocoder_frames(const float* voc_in,
         const float* dw_b = get(bp + ".dwconv.bias")->data.data();
         int dil = dilations[bi];
         int pad_l = 6 * dil;
+#if CTTS_WASM_SIMD
+        for (int t = 0; t < T; ++t) {
+            float* dst = dw_out.data() + t * vd;
+            std::memcpy(dst, dw_b, vd * sizeof(float));
+            for (int k = 0; k < 7; ++k) {
+                int s = t - (6 - k) * dil;
+                const float* src = nullptr;
+                if (s >= 0) src = h.data() + s * vd;
+                else if (st) src = st->conv_buf[bi].data() + (pad_l + s) * vd;
+                if (!src) continue;
+                const float* wt = dwconv_t_.data() + (bi * 7 + k) * vd;
+                int c = 0;
+                for (; c + 4 <= vd; c += 4) {
+                    wasm_v128_store(dst + c, wasm_f32x4_add(wasm_v128_load(dst + c),
+                        wasm_f32x4_mul(wasm_v128_load(src + c), wasm_v128_load(wt + c))));
+                }
+                for (; c < vd; ++c) dst[c] += src[c] * wt[c];
+            }
+        }
+#elif CTTS_AVX2
+        for (int t = 0; t < T; ++t) {
+            float* dst = dw_out.data() + t * vd;
+            std::memcpy(dst, dw_b, vd * sizeof(float));
+            for (int k = 0; k < 7; ++k) {
+                int s = t - (6 - k) * dil;
+                const float* src = nullptr;
+                if (s >= 0) src = h.data() + s * vd;
+                else if (st) src = st->conv_buf[bi].data() + (pad_l + s) * vd;
+                if (!src) continue;
+                const float* wt = dwconv_t_.data() + (bi * 7 + k) * vd;
+                int c = 0;
+                for (; c + 8 <= vd; c += 8) {
+                    _mm256_storeu_ps(dst + c, _mm256_add_ps(_mm256_loadu_ps(dst + c),
+                        _mm256_mul_ps(_mm256_loadu_ps(src + c), _mm256_loadu_ps(wt + c))));
+                }
+                for (; c < vd; ++c) dst[c] += src[c] * wt[c];
+            }
+        }
+#else
         for (int t = 0; t < T; ++t) {
             float* dst = dw_out.data() + t * vd;
             for (int c = 0; c < vd; ++c) {
@@ -1495,6 +2059,7 @@ void Engine::run_vocoder_frames(const float* voc_in,
                 dst[c] = acc;
             }
         }
+#endif
         if (st) {
             std::vector<float> new_cb(static_cast<size_t>(pad_l) * vd, 0.0f);
             for (int i = 0; i < pad_l; ++i) {
@@ -1553,6 +2118,9 @@ void Engine::run_vocoder_frames(const float* voc_in,
     const Tensor& head2_W = *get("voc.head2.weight");
     const float* head2_b = get("voc.head2.bias")->data.data();
     const float min_phase_scale = get("voc.min_phase_scale")->data[0];
+    // Batched head2 over all frames (was one T=1 GEMM per frame in the DSP loop).
+    std::vector<float> raw_h2_all(static_cast<size_t>(T) * 3 * N_BINS);
+    linear_tensor(h48.data(), T, vhm, head2_W, head2_b, 3 * N_BINS, raw_h2_all.data());
     double t4 = now_ms();
 
     audio.assign(static_cast<size_t>(T) * HOP_80HZ, 0.0f);
@@ -1605,7 +2173,8 @@ void Engine::run_vocoder_frames(const float* voc_in,
         double rkr = rk * r, rkr2 = rk * r2;
 
         float h_frame[WIN_OUT], xh_re[N_BINS], xh_im[N_BINS];
-        float raw_h2[3 * N_BINS], mcep_proj[2 * N_BINS], aper[N_BINS];
+        const float* raw_h2 = raw_h2_all.data() + static_cast<size_t>(t) * 3 * N_BINS;
+        float mcep_proj[2 * N_BINS], aper[N_BINS];
         float y_re[N_BINS], y_im[N_BINS];
 
         for (int n = 0; n < WIN_OUT; ++n) {
@@ -1638,7 +2207,7 @@ void Engine::run_vocoder_frames(const float* voc_in,
         const float* xc_re = &creak_re_[c_idx * N_BINS];
         const float* xc_im = &creak_im_[c_idx * N_BINS];
 
-        linear_tensor_slice(ht, 1, vhm, head2_W, head2_b, 3 * N_BINS, raw_h2);
+        (void)ht;
 
         const float* mt = mcep + t * nm;
         std::memset(mcep_proj, 0, sizeof(mcep_proj));
@@ -1653,6 +2222,16 @@ void Engine::run_vocoder_frames(const float* voc_in,
                 _mm256_storeu_ps(mcep_proj + b, _mm256_fmadd_ps(vmv, _mm256_loadu_ps(pr + b), acc));
             }
             for (; b < 2 * N_BINS; ++b) mcep_proj[b] += mv * pr[b];
+#elif CTTS_WASM_SIMD
+            {
+                v128_t vmv = wasm_f32x4_splat(mv);
+                int b = 0;
+                for (; b + 4 <= 2 * N_BINS; b += 4) {
+                    wasm_v128_store(mcep_proj + b, wasm_f32x4_add(wasm_v128_load(mcep_proj + b),
+                        wasm_f32x4_mul(vmv, wasm_v128_load(pr + b))));
+                }
+                for (; b < 2 * N_BINS; ++b) mcep_proj[b] += mv * pr[b];
+            }
 #else
             for (int b = 0; b < 2 * N_BINS; ++b) mcep_proj[b] += mv * pr[b];
 #endif
@@ -1670,6 +2249,16 @@ void Engine::run_vocoder_frames(const float* voc_in,
                 _mm256_storeu_ps(aper + b, _mm256_fmadd_ps(vbv, _mm256_loadu_ps(br + b), acc));
             }
             for (; b < N_BINS; ++b) aper[b] += bv * br[b];
+#elif CTTS_WASM_SIMD
+            {
+                v128_t vbv = wasm_f32x4_splat(bv);
+                int b = 0;
+                for (; b + 4 <= N_BINS; b += 4) {
+                    wasm_v128_store(aper + b, wasm_f32x4_add(wasm_v128_load(aper + b),
+                        wasm_f32x4_mul(vbv, wasm_v128_load(br + b))));
+                }
+                for (; b < N_BINS; ++b) aper[b] += bv * br[b];
+            }
 #else
             for (int b = 0; b < N_BINS; ++b) aper[b] += bv * br[b];
 #endif
@@ -1698,6 +2287,30 @@ void Engine::run_vocoder_frames(const float* voc_in,
                 nmag_arr[b] = em * (1.0f - vc * (1.0f - ap)) * fast_expf(clampf(raw_h2[2 * N_BINS + b], -4.0f, 3.0f));
             }
         }
+#elif CTTS_WASM_SIMD
+        {
+            const v128_t m_lo = wasm_f32x4_splat(-12.0f), m_hi = wasm_f32x4_splat(6.0f);
+            const v128_t n_lo = wasm_f32x4_splat(-4.0f), n_hi = wasm_f32x4_splat(3.0f);
+            const v128_t a_lo = wasm_f32x4_splat(0.03f), one = wasm_f32x4_splat(1.0f);
+            const v128_t vgate = wasm_f32x4_splat(gate), vvc = wasm_f32x4_splat(vc);
+            int b = 0;
+            for (; b + 4 <= N_BINS; b += 4) {
+                v128_t em = wasm_f32x4_mul(fast_expf_wasm(
+                    wasm_f32x4_max(m_lo, wasm_f32x4_min(m_hi, wasm_v128_load(mcep_proj + b)))), vgate);
+                wasm_v128_store(env_arr + b, em);
+                v128_t ap = wasm_f32x4_max(a_lo, wasm_f32x4_min(one, wasm_v128_load(aper + b)));
+                v128_t mix = wasm_f32x4_sub(one, wasm_f32x4_mul(vvc, wasm_f32x4_sub(one, ap)));
+                v128_t nm_v = wasm_f32x4_mul(wasm_f32x4_mul(em, mix), fast_expf_wasm(
+                    wasm_f32x4_max(n_lo, wasm_f32x4_min(n_hi, wasm_v128_load(raw_h2 + 2 * N_BINS + b)))));
+                wasm_v128_store(nmag_arr + b, nm_v);
+            }
+            for (; b < N_BINS; ++b) {
+                float em = fast_expf(clampf(mcep_proj[b], -12.0f, 6.0f)) * gate;
+                env_arr[b] = em;
+                float ap = clampf(aper[b], 0.03f, 1.0f);
+                nmag_arr[b] = em * (1.0f - vc * (1.0f - ap)) * fast_expf(clampf(raw_h2[2 * N_BINS + b], -4.0f, 3.0f));
+            }
+        }
 #else
         for (int b = 0; b < N_BINS; ++b) {
             float em = fast_expf(clampf(mcep_proj[b], -12.0f, 6.0f)) * gate;
@@ -1706,6 +2319,87 @@ void Engine::run_vocoder_frames(const float* voc_in,
             nmag_arr[b] = em * (1.0f - vc * (1.0f - ap)) * fast_expf(clampf(raw_h2[2 * N_BINS + b], -4.0f, 3.0f));
         }
 #endif
+#if CTTS_AVX2
+        {
+            const __m256 vcreak = _mm256_set1_ps(creak_g);
+            const __m256 vscale = _mm256_set1_ps(min_phase_scale);
+            const __m256 vone = _mm256_set1_ps(1.0f);
+            int b = 0;
+            for (; b + 8 <= N_BINS; b += 8) {
+                __m256 xr = _mm256_fmadd_ps(vcreak, _mm256_loadu_ps(xc_re + b), _mm256_loadu_ps(xh_re + b));
+                __m256 xi = _mm256_fmadd_ps(vcreak, _mm256_loadu_ps(xc_im + b), _mm256_loadu_ps(xh_im + b));
+                __m256 env = _mm256_loadu_ps(env_arr + b);
+                __m256 g_re = _mm256_mul_ps(env, _mm256_add_ps(vone, _mm256_loadu_ps(raw_h2 + b)));
+                __m256 g_im = _mm256_mul_ps(env, _mm256_loadu_ps(raw_h2 + N_BINS + b));
+                __m256 sp, cp;
+                sincos_avx2(_mm256_mul_ps(_mm256_loadu_ps(mcep_proj + N_BINS + b), vscale), sp, cp);
+                __m256 gr2 = _mm256_fnmadd_ps(g_im, sp, _mm256_mul_ps(g_re, cp));
+                __m256 gi2 = _mm256_fmadd_ps(g_re, sp, _mm256_mul_ps(g_im, cp));
+                __m256 nmag = _mm256_loadu_ps(nmag_arr + b);
+                _mm256_storeu_ps(y_re + b, _mm256_fnmadd_ps(xi, gi2,
+                    _mm256_fmadd_ps(xr, gr2, _mm256_mul_ps(_mm256_loadu_ps(xn_re + b), nmag))));
+                _mm256_storeu_ps(y_im + b, _mm256_fnmadd_ps(_mm256_set1_ps(-1.0f), _mm256_mul_ps(xi, gr2),
+                    _mm256_fmadd_ps(xr, gi2, _mm256_mul_ps(_mm256_loadu_ps(xn_im + b), nmag))));
+            }
+            for (; b < N_BINS; ++b) {
+                float xr = xh_re[b] + creak_g * xc_re[b];
+                float xi = xh_im[b] + creak_g * xc_im[b];
+                float env_mag = env_arr[b];
+                float pmin = mcep_proj[N_BINS + b] * min_phase_scale;
+                float g_re = env_mag * (1.0f + raw_h2[b]);
+                float g_im = env_mag * raw_h2[N_BINS + b];
+                float cp = std::cos(pmin), sp = std::sin(pmin);
+                float gr2 = g_re * cp - g_im * sp;
+                float gi2 = g_re * sp + g_im * cp;
+                float n_mag = nmag_arr[b];
+                y_re[b] = xr * gr2 - xi * gi2 + xn_re[b] * n_mag;
+                y_im[b] = xr * gi2 + xi * gr2 + xn_im[b] * n_mag;
+            }
+        }
+#elif CTTS_WASM_SIMD
+        {
+            const v128_t vcreak = wasm_f32x4_splat(creak_g);
+            const v128_t vscale = wasm_f32x4_splat(min_phase_scale);
+            const v128_t vone = wasm_f32x4_splat(1.0f);
+            const v128_t vneg1 = wasm_f32x4_splat(-1.0f);
+            int b = 0;
+            for (; b + 4 <= N_BINS; b += 4) {
+                v128_t xr = wasm_f32x4_add(wasm_v128_load(xh_re + b),
+                    wasm_f32x4_mul(vcreak, wasm_v128_load(xc_re + b)));
+                v128_t xi = wasm_f32x4_add(wasm_v128_load(xh_im + b),
+                    wasm_f32x4_mul(vcreak, wasm_v128_load(xc_im + b)));
+                v128_t env = wasm_v128_load(env_arr + b);
+                v128_t g_re = wasm_f32x4_mul(env, wasm_f32x4_add(vone, wasm_v128_load(raw_h2 + b)));
+                v128_t g_im = wasm_f32x4_mul(env, wasm_v128_load(raw_h2 + N_BINS + b));
+                v128_t sp, cp;
+                sincos_wasm(wasm_f32x4_mul(wasm_v128_load(mcep_proj + N_BINS + b), vscale), sp, cp);
+                v128_t gr2 = wasm_f32x4_sub(wasm_f32x4_mul(g_re, cp), wasm_f32x4_mul(g_im, sp));
+                v128_t gi2 = wasm_f32x4_add(wasm_f32x4_mul(g_re, sp), wasm_f32x4_mul(g_im, cp));
+                v128_t nmag = wasm_v128_load(nmag_arr + b);
+                wasm_v128_store(y_re + b, wasm_f32x4_add(
+                    wasm_f32x4_sub(wasm_f32x4_mul(xr, gr2), wasm_f32x4_mul(xi, gi2)),
+                    wasm_f32x4_mul(wasm_v128_load(xn_re + b), nmag)));
+                wasm_v128_store(y_im + b, wasm_f32x4_add(
+                    wasm_f32x4_add(wasm_f32x4_mul(xr, gi2), wasm_f32x4_mul(xi, gr2)),
+                    wasm_f32x4_mul(wasm_v128_load(xn_im + b), nmag)));
+                (void)vneg1;
+            }
+            for (; b < N_BINS; ++b) {
+                float xr = xh_re[b] + creak_g * xc_re[b];
+                float xi = xh_im[b] + creak_g * xc_im[b];
+                float env_mag = env_arr[b];
+                float pmin = mcep_proj[N_BINS + b] * min_phase_scale;
+                float g_re = env_mag * (1.0f + raw_h2[b]);
+                float g_im = env_mag * raw_h2[N_BINS + b];
+                float cp = std::cos(pmin), sp = std::sin(pmin);
+                float gr2 = g_re * cp - g_im * sp;
+                float gi2 = g_re * sp + g_im * cp;
+                float n_mag = nmag_arr[b];
+                y_re[b] = xr * gr2 - xi * gi2 + xn_re[b] * n_mag;
+                y_im[b] = xr * gi2 + xi * gr2 + xn_im[b] * n_mag;
+            }
+        }
+#else
         for (int b = 0; b < N_BINS; ++b) {
             float xr = xh_re[b] + creak_g * xc_re[b];
             float xi = xh_im[b] + creak_g * xc_im[b];
@@ -1720,6 +2414,7 @@ void Engine::run_vocoder_frames(const float* voc_in,
             y_re[b] = xr * gr2 - xi * gi2 + xn_re[b] * n_mag;
             y_im[b] = xr * gi2 + xi * gr2 + xn_im[b] * n_mag;
         }
+#endif
         double tg3 = s_acc ? now_ms() : 0.0;
         if (s_acc) *s_acc += tg3 - tg2;
 

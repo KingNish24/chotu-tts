@@ -22,13 +22,12 @@ permissions:
   id-token: write
 
 jobs:
-  build-and-publish:
-    name: Build and publish chotu-tts
+  resolve:
+    name: Resolve ref and verify version
     runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/chotu-tts
-
+    outputs:
+      ref: ${{ steps.ref.outputs.ref }}
+      tag: ${{ steps.ref.outputs.tag }}
     steps:
       - name: Resolve ref and tag
         id: ref
@@ -50,15 +49,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.ref.outputs.ref }}
-          fetch-depth: 0
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: Set up Python
-        run: uv python install 3.11
 
       - name: Verify tag matches package version
         if: steps.ref.outputs.tag != ''
@@ -75,18 +65,122 @@ jobs:
             exit 1
           fi
 
-      - name: Build package
-        run: uv build
+  build-sdist:
+    name: Build sdist
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.11
+      - run: uv build --sdist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+
+  build-wheels:
+    name: Build wheel (${{ matrix.platform }})
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: manylinux_2_35_x86_64
+            lib: src/chotu_tts/_bin/libchotu_ctts.so
+          - os: macos-14
+            platform: macosx_12_0_arm64
+            lib: src/chotu_tts/_bin/libchotu_ctts.dylib
+          - os: windows-latest
+            platform: win_amd64
+            lib: src/chotu_tts/_bin/chotu_ctts.dll
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - run: uv python install 3.11
+
+      - name: Build native library (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p src/chotu_tts/_bin
+          g++ -std=c++20 -O3 -ffast-math -fPIC -shared -static-libstdc++ -static-libgcc -pthread \
+            -Inative native/ctts_engine.cpp native/ctts_capi.cpp \
+            -o "${{ matrix.lib }}"
+
+      - name: Build native library (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p src/chotu_tts/_bin
+          clang++ -std=c++20 -O3 -ffast-math -fPIC -shared -pthread \
+            -Inative native/ctts_engine.cpp native/ctts_capi.cpp \
+            -o "${{ matrix.lib }}"
+
+      - name: Build native library (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile DLL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src/chotu_tts/_bin | Out-Null
+          cl /nologo /std:c++20 /O2 /arch:AVX2 /fp:fast /LD /EHsc /MT `
+            /Inative native\ctts_engine.cpp native\ctts_capi.cpp `
+            /Fe:"${{ matrix.lib }}"
+
+      - name: Build and tag platform wheel
+        shell: bash
+        run: |
+          uv build --wheel
+          uvx wheel tags --platform-tag="${{ matrix.platform }}" --remove dist/*.whl
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/*.whl
+
+  publish:
+    name: Publish to PyPI
+    needs: [resolve, build-sdist, build-wheels]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/chotu-tts
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -lh dist/
 
       - name: Publish to PyPI (Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
 
       - name: Create or update GitHub release
-        if: steps.ref.outputs.tag != ''
+        if: needs.resolve.outputs.tag != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.ref.outputs.tag }}
+          TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
