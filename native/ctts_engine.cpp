@@ -23,7 +23,7 @@
 #include <immintrin.h>
 #endif
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 #define CTTS_AVX2 1
 #else
 #define CTTS_AVX2 0

@@ -4,4 +4,4 @@
 workflow bumps it automatically, so do not duplicate the version anywhere else.
 """
 
-__version__ = "0.3.3"
+__version__ = "0.3.4"

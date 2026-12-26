@@ -122,7 +122,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p src/chotu_tts/_bin
-          g++ -std=c++20 -O3 -ffast-math -fPIC -shared -static-libstdc++ -static-libgcc -pthread \
+          g++ -std=c++20 -O3 -ffast-math -march=x86-64-v3 -fPIC -shared -static-libstdc++ -static-libgcc -pthread \
             -Inative native/ctts_engine.cpp native/ctts_capi.cpp \
             -o "${{ matrix.lib }}"
 
