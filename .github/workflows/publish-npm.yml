@@ -190,8 +190,14 @@ jobs:
 
       # The npm CLI detects the GitHub OIDC identity and exchanges it
       # automatically; provenance is generated automatically. No token.
+      # Publish the extracted tarball folder, not the .tgz path: npm
+      # misinterprets `npm publish dist/*.tgz` as a git repository spec
+      # (tries ls-remote on github.com/dist/<tarball> and fails).
       - name: Publish to npm
-        run: npm publish dist/*.tgz --access public
+        run: |
+          mkdir -p publish
+          tar -xzf dist/*.tgz -C publish --strip-components=1
+          npm publish ./publish --access public
 
   release:
     name: GitHub release
