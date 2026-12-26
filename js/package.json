@@ -1,6 +1,6 @@
 {
   "name": "chotu-tts",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Chotu-TTS in the browser/Node: ultra-small streaming TTS (.ctts Wasm engine + uccharan G2P).",
   "license": "Apache-2.0",
   "author": "KingNish",
