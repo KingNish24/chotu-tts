@@ -40,6 +40,24 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          # Push HEAD:main, rebasing onto any bump commit a concurrent
+          # workflow (publish-npm) landed in the meantime. The caller
+          # creates the tag only after this succeeds.
+          push_main_with_retry() {
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if git push origin HEAD:main; then
+                return 0
+              fi
+              echo "::warning::push rejected (attempt $attempt/5); fetching and rebasing onto origin/main..."
+              git fetch origin main
+              git rebase origin/main
+              sleep $((attempt * 2))
+            done
+            echo "::error::failed to push bump commit after 5 attempts"
+            return 1
+          }
+
           VERSION_FILE="src/chotu_tts/_version.py"
           CURRENT=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$VERSION_FILE")
           LATEST_TAG=$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1)
@@ -61,7 +79,7 @@ jobs:
               sed -i "s/^__version__ = \".*\"$/__version__ = \"$NEXT\"/" "$VERSION_FILE"
               git add "$VERSION_FILE"
               git commit -m "chore(release): v$NEXT"
-              git push origin HEAD:main
+              push_main_with_retry
               TAG="v$NEXT"
             fi
           fi

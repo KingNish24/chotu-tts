@@ -17,8 +17,13 @@
 #include <fstream>
 #include <random>
 
-#if defined(__AVX2__) && defined(__FMA__)
+// _mm_pause() (used by cpu_pause below) needs immintrin on every x86
+// target, not only AVX2 ones — e.g. plain Linux g++ without -mavx2.
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
+#endif
+
+#if defined(__AVX2__) && defined(__FMA__)
 #define CTTS_AVX2 1
 #else
 #define CTTS_AVX2 0

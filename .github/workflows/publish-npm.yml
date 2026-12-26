@@ -73,6 +73,25 @@ jobs:
             [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
           }
 
+          # Push HEAD:main, rebasing onto any bump commit a concurrent
+          # workflow (auto-release) landed in the meantime. Callers create
+          # the release tag only after this succeeds, so the tag points at
+          # the rebased commit that actually landed on main.
+          push_main_with_retry() {
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if git push origin HEAD:main; then
+                return 0
+              fi
+              echo "::warning::push rejected (attempt $attempt/5); fetching and rebasing onto origin/main..."
+              git fetch origin main
+              git rebase origin/main
+              sleep $((attempt * 2))
+            done
+            echo "::error::failed to push bump commit after 5 attempts"
+            return 1
+          }
+
           REF="${{ github.sha }}"
           TAG=""
           if [ -n "$PUBLISHED" ] && ver_le "$CURRENT" "$PUBLISHED"; then
@@ -91,8 +110,8 @@ jobs:
             (cd js && npm version "$NEW_VER" --no-git-tag-version)
             git add js/package.json js/package-lock.json
             git commit -m "chore(release-js): v$NEW_VER"
+            push_main_with_retry
             git tag "js-v$NEW_VER"
-            git push origin HEAD:main
             git push origin "js-v$NEW_VER"
             REF=$(git rev-parse HEAD)
             TAG="js-v$NEW_VER"
