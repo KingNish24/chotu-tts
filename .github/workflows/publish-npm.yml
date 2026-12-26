@@ -1,22 +1,33 @@
 name: Publish to npm
 
 # Mirrors auto-release.yml + publish.yml for the JS/Wasm package in js/.
-# Triggers when main touches js/ or native/, or manually via workflow_dispatch.
-# Requires npm Trusted Publishing (OIDC) configured on npmjs.com for package
-# "chotu-tts": publisher GitHub Actions, owner KingNish24, repository
-# chotu-tts, workflow publish-npm.yml, "Allow npm publish" enabled.
+# Trusted publishing (OIDC) only: credentials are scoped per job —
+# `resolve` may write repo contents (version bump + tag), `build` is
+# read-only and runs untrusted install/build/test steps, `publish` holds
+# the short-lived npm OIDC token and nothing else.
+#
+# Requires npm Trusted Publishing configured on npmjs.com for "chotu-tts":
+# GitHub Actions, owner KingNish24, repository chotu-tts, workflow
+# publish-npm.yml, environment blank, "Allow npm publish" enabled.
 
 on:
   push:
     branches:
       - main
+    # Only functional changes publish a new version; docs/tests/chores in
+    # js/ do not spam patch releases.
     paths:
-      - "js/**"
-      - "native/**"
+      - "js/package.json"
+      - "js/src/**"
+      - "js/scripts/build-wasm.mjs"
+      - "native/ctts_engine.cpp"
+      - "native/ctts_engine.hpp"
+      - "native/ctts_capi.cpp"
+      - "native/wasm/chotu_wasm.js"
   workflow_dispatch:
     inputs:
       bump:
-        description: "Bump patch version before publishing (true/false)"
+        description: "Bump patch version before publishing if not already ahead of npm (true/false)"
         required: false
         default: "true"
         type: string
@@ -25,39 +36,28 @@ concurrency:
   group: publish-npm
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
 
 jobs:
-  build-and-publish:
-    if: github.event_name == 'workflow_dispatch' || !startsWith(github.event.head_commit.message, 'chore(release-js):')
+  resolve:
+    name: Resolve ref and bump version if needed
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      ref: ${{ steps.ver.outputs.ref }}
+      tag: ${{ steps.ver.outputs.tag }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
 
-      - name: Set up Emscripten (emsdk)
-        uses: mymindstorm/setup-emsdk@v14
-
-      - name: Build Wasm (base SIMD128 + relaxed-SIMD)
-        run: node js/scripts/build-wasm.mjs
-
-      - name: Install JS dependencies and run tests
-        working-directory: js
-        run: |
-          npm ci
-          npm test
-
-      - name: Bump patch version in js/package.json (if new)
+      - name: Bump version if js/package.json is not ahead of npm
         id: ver
         shell: bash
         env:
@@ -68,24 +68,133 @@ jobs:
           PUBLISHED=$(npm view chotu-tts version 2>/dev/null || echo "")
           echo "Current js/package.json: $CURRENT | npm latest: ${PUBLISHED:-none}"
 
-          if [ "$DO_BUMP" = "true" ] && [ -n "$PUBLISHED" ] && [ "$CURRENT" = "$PUBLISHED" ]; then
+          # ver_le A B: true when A <= B (dotted-version ordering).
+          ver_le() {
+            [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
+          }
+
+          REF="${{ github.sha }}"
+          TAG=""
+          if [ -n "$PUBLISHED" ] && ver_le "$CURRENT" "$PUBLISHED"; then
+            if [ "$DO_BUMP" != "true" ]; then
+              echo "::error::js/package.json ($CURRENT) is not ahead of npm latest ($PUBLISHED). Bump it manually, or dispatch with bump=true."
+              exit 1
+            fi
+            # Publish published+1 patch, even when the repo version fell
+            # behind npm (re-running an old SHA, manual publish, ...).
+            MAJOR=$(echo "$PUBLISHED" | cut -d. -f1)
+            MINOR=$(echo "$PUBLISHED" | cut -d. -f2)
+            PATCH=$(echo "$PUBLISHED" | cut -d. -f3)
+            NEW_VER="$MAJOR.$MINOR.$((PATCH + 1))"
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            (cd js && npm version patch --no-git-tag-version)
-            NEW_VER=$(node -p "require('./js/package.json').version")
+            (cd js && npm version "$NEW_VER" --no-git-tag-version)
             git add js/package.json js/package-lock.json
             git commit -m "chore(release-js): v$NEW_VER"
             git tag "js-v$NEW_VER"
             git push origin HEAD:main
             git push origin "js-v$NEW_VER"
-            echo "version=$NEW_VER" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=$CURRENT" >> "$GITHUB_OUTPUT"
+            REF=$(git rev-parse HEAD)
+            TAG="js-v$NEW_VER"
+            CURRENT="$NEW_VER"
           fi
 
-      # Trusted Publishing (OIDC): the npm CLI detects the GitHub OIDC
-      # identity (id-token: write above) and exchanges it automatically;
-      # no NPM_TOKEN secret is needed. Provenance is generated automatically.
-      - name: Publish to npm (OIDC Trusted Publishing)
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Publishing version: $CURRENT (tag: ${TAG:-none}) from ref $REF"
+
+  build:
+    name: Build Wasm, test, and pack
+    needs: resolve
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Set up Emscripten (emsdk)
+        uses: mymindstorm/setup-emsdk@v14
+
+      - name: Build Wasm (base SIMD128 + relaxed-SIMD)
+        run: node js/scripts/build-wasm.mjs
+
+      # The end-to-end test needs a .ctts model + voice (local training
+      # outputs, not in git). Fetch them so the Wasm build is exercised
+      # before publishing.
+      - name: Download .ctts model and voice for end-to-end test
+        run: |
+          mkdir -p outputs/ctts/voices
+          curl -L --fail -o outputs/ctts/chotu_v0_3_int8.ctts \
+            "https://huggingface.co/KingNish/Chotu-TTS-v0.3/resolve/main/chotu_v0_3_int8.ctts"
+          curl -L --fail -o outputs/ctts/voices/af_bella.bin \
+            "https://huggingface.co/KingNish/Chotu-TTS-v0.3/resolve/main/voices_ctts/af_bella.bin"
+
+      - name: Install JS dependencies and run tests
         working-directory: js
-        run: npm publish --access public
+        run: |
+          npm ci
+          npm test
+
+      - name: Pack tarball
+        working-directory: js
+        run: npm pack
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarball
+          path: js/*.tgz
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm (Trusted Publishing)
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-tarball
+          path: dist
+
+      # The npm CLI detects the GitHub OIDC identity and exchanges it
+      # automatically; provenance is generated automatically. No token.
+      - name: Publish to npm
+        run: npm publish dist/*.tgz --access public
+
+  release:
+    name: GitHub release
+    needs: [resolve, publish]
+    if: needs.resolve.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-tarball
+          path: dist
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --generate-notes --title "$TAG"
+          fi

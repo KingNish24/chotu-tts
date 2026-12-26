@@ -67,7 +67,9 @@ class RunStats:
             self.audio_s = self.n_samples / self.sample_rate
             return
 
-        q: queue.Queue = queue.Queue()
+        # Bounded so a fast producer cannot buffer the whole stream ahead of
+        # a realtime consumer (playback); backpressure keeps memory flat.
+        q: queue.Queue = queue.Queue(maxsize=4)
         done = object()
 
         def producer() -> None:

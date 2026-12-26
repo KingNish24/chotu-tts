@@ -17,14 +17,16 @@ on:
         required: false
         type: string
 
-permissions:
-  contents: write
-  id-token: write
+# Credentials are scoped per job: only `publish` gets the OIDC token (and
+# contents: write for the GitHub release); build jobs stay read-only.
+permissions: {}
 
 jobs:
   resolve:
     name: Resolve ref and verify version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       ref: ${{ steps.ref.outputs.ref }}
       tag: ${{ steps.ref.outputs.tag }}
@@ -69,6 +71,8 @@ jobs:
     name: Build sdist
     needs: resolve
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,6 +90,8 @@ jobs:
   build-wheels:
     name: Build wheel (${{ matrix.platform }})
     needs: resolve
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -93,7 +99,7 @@ jobs:
           - os: ubuntu-22.04
             platform: manylinux_2_35_x86_64
             lib: src/chotu_tts/_bin/libchotu_ctts.so
-          - os: macos-14
+          - os: macos-26
             platform: macosx_12_0_arm64
             lib: src/chotu_tts/_bin/libchotu_ctts.dylib
           - os: windows-latest
@@ -125,7 +131,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p src/chotu_tts/_bin
-          clang++ -std=c++20 -O3 -ffast-math -fPIC -shared -pthread \
+          MACOSX_DEPLOYMENT_TARGET=12.0 clang++ -std=c++20 -O3 -ffast-math -fPIC -shared -pthread \
             -Inative native/ctts_engine.cpp native/ctts_capi.cpp \
             -o "${{ matrix.lib }}"
 
@@ -160,6 +166,9 @@ jobs:
     name: Publish to PyPI
     needs: [resolve, build-sdist, build-wheels]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
     environment:
       name: pypi
       url: https://pypi.org/p/chotu-tts

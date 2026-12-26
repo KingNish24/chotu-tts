@@ -35,7 +35,9 @@ test("ipaToPhonemeIds adds BOS/EOS and skips unknown chars", () => {
 });
 
 test("textToPhonemeIds matches Python uccharan fixtures (US and GB)", async () => {
-  const vocab = await loadVocab();
+  // Hermetic: use the committed vocab fixture instead of fetching from
+  // Hugging Face, so CI failures here mean code broke, not the network.
+  const vocab = await loadVocab({ vocab: readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures/vocab.json")) });
   for (const [text, voice, ipa] of FIXTURES) {
     assert.deepEqual(await textToPhonemeIds(text, { voice, vocab }), ipaToPhonemeIds(ipa, vocab), `${voice}: ${text}`);
   }
