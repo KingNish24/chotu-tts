@@ -49,9 +49,16 @@ def extract_sentences(text: str) -> list[str]:
             continue
         if s.count(" ") < 5:
             continue
-        # Reject front/back-matter fragments (publisher lines etc.).
+        # Reject front/back-matter and editorial fragments: must look like
+        # narrative prose (capital start, terminal punctuation, no markers).
         low = s.lower()
-        if any(w in low for w in ("gutenberg", "chittingham", "chitting ", "publisher", "illustration")):
+        if any(w in low for w in ("gutenberg", "chittingham", "chitting ", "publisher", "illustration", "austenians", "janites")):
+            continue
+        if not re.match(r'^["“\']?[A-Z]', s):
+            continue
+        if not re.search(r"[.!?]\s*[\"”']?$", s):
+            continue
+        if "--" in s or "_" in s:
             continue
         key = low
         if key in seen:
