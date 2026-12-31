@@ -70,12 +70,12 @@ class MultiScaleSTFTLoss(nn.Module):
     def __init__(self, ffts: tuple[int, ...] = (512, 1024, 2048)):
         super().__init__()
         self.ffts = ffts
-        self.windows = nn.ModuleDict(
-            {str(n): nn.Parameter(torch.hann_window(n), requires_grad=False) for n in ffts}
-        )
+        self._wins: dict[int, torch.Tensor] = {}
+        for n in ffts:
+            self.register_buffer(f"win_{n}", torch.hann_window(n))
 
     def _mag(self, wav: torch.Tensor, n_fft: int) -> torch.Tensor:
-        win = self.windows[str(n_fft)].to(dtype=wav.dtype)
+        win = getattr(self, f"win_{n_fft}").to(dtype=wav.dtype)
         spec = torch.stft(wav, n_fft, hop_length=n_fft // 4, window=win, return_complex=True)
         return spec.abs()
 
