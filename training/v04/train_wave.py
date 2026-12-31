@@ -33,17 +33,36 @@ from training.v04.losses_wave import WaveformLoss
 
 
 def _seeded_batches(rows, data_dir, vocab, args, rng):
+    # ``rows`` may be Sample12k objects (precomputed cache) or manifest dicts.
+    from training.v04.dataset12k import Sample12k
+
     order = rng.permutation(len(rows))
     for start in range(0, len(order), args.batch_size):
         idx = order[start : start + args.batch_size]
         samples = []
         for i in idx:
-            s = load_sample_12k(rows[int(i)], data_dir, vocab, lang=args.lang,
+            item = rows[int(i)]
+            if isinstance(item, Sample12k):
+                samples.append(item)
+                continue
+            s = load_sample_12k(item, data_dir, vocab, lang=args.lang,
                                   use_espeak_durations=not args.uniform_durations)
             if s is not None:
                 samples.append(s)
         if samples:
             yield build_batch(samples, vocab["PAD"], device=args.device)
+
+
+def _load_cache(cache_dir: str) -> list:
+    from training.v04.dataset12k import Sample12k
+
+    out = []
+    for path in sorted(Path(cache_dir).glob("*.npz")):
+        z = np.load(path)
+        out.append(Sample12k(ids=z["ids"], stress=z["stress"], tone=z["tone"],
+                             durs=z["durs"], wav=z["wav"], spk_id=int(z["spk_id"]),
+                             frames=int(z["frames"])))
+    return out
 
 
 def _save_ckpt(path: Path, model, opt, step, best, args) -> None:
@@ -100,6 +119,7 @@ def main() -> None:
     ap.add_argument("--save-every", type=int, default=250)
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--max-rows", type=int, default=0, help="Cap manifest rows (0 = all)")
+    ap.add_argument("--cache-dir", default=None, help="Precomputed .npz cache from prep12k (fast path)")
     args = ap.parse_args()
 
     if args.threads:
@@ -108,11 +128,15 @@ def main() -> None:
     rng = np.random.default_rng(args.seed)
     dev = args.device
 
-    rows = load_manifest(args.manifest)
-    if args.voice:
-        rows = [r for r in rows if r.get("voice") == args.voice or str(r.get("voice_id", "")) == args.voice]
-    if args.max_rows:
-        rows = rows[: args.max_rows]
+    if args.cache_dir:
+        rows = _load_cache(args.cache_dir)
+        print(f"[cache] loaded {len(rows)} samples from {args.cache_dir}", flush=True)
+    else:
+        rows = load_manifest(args.manifest)
+        if args.voice:
+            rows = [r for r in rows if r.get("voice") == args.voice or str(r.get("voice_id", "")) == args.voice]
+        if args.max_rows:
+            rows = rows[: args.max_rows]
     if not rows:
         raise ValueError("No rows after filtering manifest")
     print(f"[v04-12k stage {args.stage}] rows={len(rows)} head={args.wave_head} ola={args.ola_factor}", flush=True)
