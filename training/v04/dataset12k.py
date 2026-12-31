@@ -167,7 +167,11 @@ def _espeak_lib() -> ctypes.CDLL | None:
             ]
             lib.espeak_Synth.restype = ctypes.c_int
             lib.espeak_Synchronize.argtypes = []
-            data_candidates = ["/usr/share/espeak-ng-data", "/usr/lib/espeak-ng-data"]
+            data_candidates = [
+                "/usr/lib/x86_64-linux-gnu/espeak-ng-data",
+                "/usr/share/espeak-ng-data",
+                "/usr/lib/espeak-ng-data",
+            ]
             try:
                 import espeakng_loader  # type: ignore
 
