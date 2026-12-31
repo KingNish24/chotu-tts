@@ -91,7 +91,7 @@ def _apply_freezing(model: ChotuV04Predictor, stage: int) -> list[str]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Train v04-12k direct-waveform predictor")
-    ap.add_argument("--manifest", required=True)
+    ap.add_argument("--manifest", default=None, help="Required unless --cache-dir is given")
     ap.add_argument("--data-dir", default=".")
     ap.add_argument("--voice", default=None, help="Filter manifest to this voice (prototype: single speaker)")
     ap.add_argument("--out-dir", required=True)
@@ -130,6 +130,8 @@ def main() -> None:
 
     if args.cache_dir:
         rows = _load_cache(args.cache_dir)
+    elif not args.manifest:
+        ap.error("--manifest is required when --cache-dir is not given")
         print(f"[cache] loaded {len(rows)} samples from {args.cache_dir}", flush=True)
     else:
         rows = load_manifest(args.manifest)
