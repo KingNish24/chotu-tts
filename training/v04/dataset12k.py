@@ -137,7 +137,9 @@ class _Event(ctypes.Structure):
 
 _EVENT_PHONEME = 7
 _EVENT_MSG_TERMINATED = 6
-_SYNTH_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_short), ctypes.POINTER(_Event))
+_SYNTH_CB = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.POINTER(ctypes.c_short), ctypes.c_int, ctypes.POINTER(_Event)
+)
 
 
 def _espeak_lib() -> ctypes.CDLL | None:
@@ -208,7 +210,7 @@ def espeak_relative_durations(text: str, lang: str = "en-us") -> list[float] | N
     events: list[tuple[str, int]] = []
     end_ms = [0]
 
-    def _cb(_wav: Any, _numsamples: Any, ev: Any) -> int:
+    def _cb(wav: Any, numsamples: Any, ev: Any) -> int:
         i = 0
         while ev[i].type != 0:
             e = ev[i]
