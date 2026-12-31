@@ -147,6 +147,9 @@ def main() -> None:
     ap.add_argument("--w-l1", type=float, default=1.0)
     ap.add_argument("--w-mel", type=float, default=15.0)
     ap.add_argument("--w-stft", type=float, default=1.0)
+    ap.add_argument("--w-wss", type=float, default=0.0, help="WeSpeaker cosine loss weight (0 = off)")
+    ap.add_argument("--w-utmos", type=float, default=0.0, help="UTMOS loss weight (negative MOS scale; 0 = off)")
+    ap.add_argument("--perceptual-every", type=int, default=1, help="Apply WSS/UTMOS every N steps (1 = every step)")
     ap.add_argument("--wave-head", choices=["interp", "linear"], default="interp")
     ap.add_argument("--ola-factor", type=int, default=1)
     ap.add_argument("--num-speakers", type=int, default=1)
@@ -218,6 +221,12 @@ def main() -> None:
         print(f"[resume] {args.resume} at step {ck.get('step')}", flush=True)
 
     loss_fn = WaveformLoss(sample_rate=12000, w_l1=args.w_l1, w_mel=args.w_mel, w_stft=args.w_stft).to(dev)
+    perceptual = None
+    if args.w_wss > 0 or args.w_utmos > 0:
+        from training.perceptual import PerceptualLosses
+
+        perceptual = PerceptualLosses(device=dev, wss=args.w_wss > 0, utmos=args.w_utmos > 0)
+        print(f"[perceptual] wss_weight={args.w_wss} utmos_weight={args.w_utmos} every={args.perceptual_every} step(s)", flush=True)
     ckpt_dir = Path(args.out_dir) / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     best = float("inf")
@@ -277,6 +286,12 @@ def main() -> None:
                 loss = losses["total"] + args.w_dur * 0.1 * dur_loss
                 log = {k: float(v.detach()) for k, v in losses.items()}
                 log["dur"] = float(dur_loss.detach())
+                if perceptual is not None and (step + 1) % max(args.perceptual_every, 1) == 0:
+                    perc = perceptual(wav_pred[:, :n].float(), batch["wav"][:, :n].float(), 12000)
+                    for pk, pv in perc.items():
+                        w = args.w_wss if pk == "wss" else args.w_utmos
+                        loss = loss + w * pv.float()
+                        log[pk] = float(pv.detach())
             loss.backward()
             torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], args.grad_clip)
             opt.step(); sched.step()
