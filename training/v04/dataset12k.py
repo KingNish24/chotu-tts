@@ -165,6 +165,7 @@ def _espeak_lib() -> ctypes.CDLL | None:
                 lib.espeak_SetSynthCallback.restype = ctypes.c_int
             lib.espeak_Synth.argtypes = [
                 ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint, ctypes.c_int,
+                ctypes.c_uint, ctypes.c_int,
                 ctypes.POINTER(ctypes.c_uint), ctypes.c_void_p,
             ]
             lib.espeak_Synth.restype = ctypes.c_int
@@ -194,35 +195,41 @@ def _espeak_lib() -> ctypes.CDLL | None:
 
 
 def espeak_relative_durations(text: str, lang: str = "en-us") -> list[float] | None:
-    """Per-phoneme relative durations (ms) from eSpeak events, or None."""
+    """Per-phoneme relative durations (ms) from eSpeak events, or None.
+
+    Walks the event array by index (``ev[i].type != 0`` terminator) exactly
+    like the proven multilingual ``espeak_durations`` module; pointer-chasing
+    with ``cast`` segfaults because the array is not null-terminated by a
+    single MSG_TERMINATED entry per callback chunk in the way assumed here.
+    """
     lib = _espeak_lib()
     if lib is None:
         return None
     events: list[tuple[str, int]] = []
-    done = threading.Event()
+    end_ms = [0]
 
-    def _cb(_samples: Any, events_ptr: Any) -> int:
-        ev = events_ptr
-        while ev and ev.contents.type != _EVENT_MSG_TERMINATED:
-            if ev.contents.type == _EVENT_PHONEME:
-                name = ev.contents.id.name.decode("utf-8", "replace") if ev.contents.id.name else ""
-                events.append((name, int(ev.contents.audio_position)))
-            ev = ctypes.cast(ctypes.addressof(ev.contents) + ctypes.sizeof(_Event),
-                             ctypes.POINTER(_Event))
-            if ev.contents.type == _EVENT_MSG_TERMINATED:
-                break
-        done.set()
+    def _cb(_wav: Any, _numsamples: Any, ev: Any) -> int:
+        i = 0
+        while ev[i].type != 0:
+            e = ev[i]
+            if e.type == _EVENT_PHONEME:
+                raw = bytes(e.id.string).split(b"\x00", 1)[0]
+                events.append((raw.decode("utf-8", "replace"), int(e.audio_position)))
+            elif e.type == 1:  # _EVENT_WORD: boundary marker -> pause/space
+                events.append(("", int(e.audio_position)))
+            elif e.type == _EVENT_MSG_TERMINATED:
+                end_ms[0] = int(e.audio_position)
+            i += 1
         return 0
 
     with _ESPEAK_LOCK:
-        lib.espeak_SetVoiceByName(lang.encode())
-        # The callback type must match between SetSynthCallback and the fn.
         cb = _SYNTH_CB(_cb)
-        try:
-            lib.espeak_SetSynthCallback(cb)
-        except Exception:
+        lib.espeak_SetVoiceByName(lang.encode())
+        lib.espeak_SetSynthCallback(cb)
+        payload = text.encode("utf-8")
+        status = lib.espeak_Synth(payload, len(payload), 0, 1, 0, 1, None, None)
+        if status != 0:
             return None
-        lib.espeak_Synth(text.encode("utf-8"), len(text.encode("utf-8")) + 1, 0, 0, None, None)
         lib.espeak_Synchronize()
     if not events:
         return None
