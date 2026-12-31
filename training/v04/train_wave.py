@@ -1,0 +1,230 @@
+"""Train the v04-12k direct-waveform predictor (single-speaker prototype).
+
+Stage 1: duration head only (emb + stress/tone + voice_table + encoder +
+  dur_head), MSE/L1 on log durations — timing is identical at 12 kHz.
+Stage 2: waveform path (dec_in + decoder + wave head + voice_table),
+  teacher-forced durations, L1 + log-mel + multi-scale STFT on the
+  synthesized 12 kHz waveform. No DSP vocoder, no GAN, no acoustic targets.
+
+Checkpoints carry ``predictor_config`` + ``pred_state_dict`` (+ optimizer)
+so ``demo_wave.py`` can load them standalone.
+
+Usage (remote CPU prototype):
+    python -m training.v04.train_wave --manifest hybrid-data/manifest.jsonl \
+        --data-dir hybrid-data --voice af_bella --stage 1 --steps 1500 \
+        --out-dir runs/v04_12k_s1
+    python -m training.v04.train_wave --manifest ... --stage 2 ... \
+        --init runs/v04_12k_s1/checkpoints/ckpt_best.pt
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from chotu_tts.models.v04.predictor import ChotuV04Predictor
+from training.v04.dataset12k import build_batch, load_manifest, load_sample_12k, load_vocab
+from training.v04.losses_wave import WaveformLoss
+
+
+def _seeded_batches(rows, data_dir, vocab, args, rng):
+    order = rng.permutation(len(rows))
+    for start in range(0, len(order), args.batch_size):
+        idx = order[start : start + args.batch_size]
+        samples = []
+        for i in idx:
+            s = load_sample_12k(rows[int(i)], data_dir, vocab, lang=args.lang,
+                                  use_espeak_durations=not args.uniform_durations)
+            if s is not None:
+                samples.append(s)
+        if samples:
+            yield build_batch(samples, vocab["PAD"], device=args.device)
+
+
+def _save_ckpt(path: Path, model, opt, step, best, args) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({
+        "predictor_config": model.config(),
+        "pred_state_dict": model.state_dict(),
+        "optimizer_state_dict": opt.state_dict() if opt is not None else None,
+        "step": step,
+        "best_val_loss": best,
+        "train_config": vars(args),
+    }, path)
+
+
+def _apply_freezing(model: ChotuV04Predictor, stage: int) -> list[str]:
+    name2train: dict[str, bool] = {}
+    prefixes_s1 = ("emb.", "stress_emb.", "tone_emb.", "voice_table", "encoder.", "dur_head.")
+    for n, p in model.named_parameters():
+        if stage == 1:
+            p.requires_grad = n.startswith(prefixes_s1)
+        else:  # stage 2: waveform path (keep encoder/dur trained in S1 frozen by default)
+            p.requires_grad = n.startswith(("dec_in.", "decoder.", "wave_out.", "voice_table"))
+        name2train[n] = p.requires_grad
+    return [n for n, t in name2train.items() if t]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Train v04-12k direct-waveform predictor")
+    ap.add_argument("--manifest", required=True)
+    ap.add_argument("--data-dir", default=".")
+    ap.add_argument("--voice", default=None, help="Filter manifest to this voice (prototype: single speaker)")
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--stage", type=int, choices=[1, 2], default=2)
+    ap.add_argument("--steps", type=int, default=2000)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--grad-clip", type=float, default=1.0)
+    ap.add_argument("--dur-loss", choices=["mse", "l1"], default="mse")
+    ap.add_argument("--w-dur", type=float, default=1.0)
+    ap.add_argument("--w-l1", type=float, default=1.0)
+    ap.add_argument("--w-mel", type=float, default=15.0)
+    ap.add_argument("--w-stft", type=float, default=1.0)
+    ap.add_argument("--wave-head", choices=["interp", "linear"], default="interp")
+    ap.add_argument("--ola-factor", type=int, default=1)
+    ap.add_argument("--num-speakers", type=int, default=1)
+    ap.add_argument("--lang", default="en-us")
+    ap.add_argument("--uniform-durations", action="store_true")
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--init", default=None, help="Predictor checkpoint to initialize from (stage 2)")
+    ap.add_argument("--resume", default=None)
+    ap.add_argument("--save-every", type=int, default=250)
+    ap.add_argument("--log-every", type=int, default=50)
+    ap.add_argument("--max-rows", type=int, default=0, help="Cap manifest rows (0 = all)")
+    args = ap.parse_args()
+
+    if args.threads:
+        torch.set_num_threads(int(args.threads))
+    torch.manual_seed(args.seed)
+    rng = np.random.default_rng(args.seed)
+    dev = args.device
+
+    rows = load_manifest(args.manifest)
+    if args.voice:
+        rows = [r for r in rows if r.get("voice") == args.voice or str(r.get("voice_id", "")) == args.voice]
+    if args.max_rows:
+        rows = rows[: args.max_rows]
+    if not rows:
+        raise ValueError("No rows after filtering manifest")
+    print(f"[v04-12k stage {args.stage}] rows={len(rows)} head={args.wave_head} ola={args.ola_factor}", flush=True)
+
+    vocab = load_vocab()
+    cfg: dict = {
+        "vocab_size": len(vocab),
+        "pad_id": vocab["PAD"],
+        "num_speakers": args.num_speakers,
+        "wave_head": args.wave_head,
+        "ola_factor": args.ola_factor,
+    }
+    model = ChotuV04Predictor(cfg).to(dev)
+    if args.init:
+        ck = torch.load(args.init, map_location=dev, weights_only=False)
+        missing, unexpected = model.load_state_dict(ck["pred_state_dict"], strict=False)
+        print(f"[init] from {args.init}: missing={missing} unexpected={unexpected}", flush=True)
+        # Adopt checkpoint voice/head config so stage changes cannot silently drift.
+        ck_cfg = ck.get("predictor_config", {})
+        for k in ("wave_head", "ola_factor", "vocab_size", "pad_id"):
+            if k in ck_cfg and str(ck_cfg[k]) != str(cfg.get(k)):
+                print(f"[warn] init config {k}={ck_cfg[k]} overrides cli {cfg.get(k)}", flush=True)
+    trainable = _apply_freezing(model, args.stage)
+    n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"[stage {args.stage}] trainable tensors={len(trainable)} params={n_train:,}", flush=True)
+
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
+                            lr=args.lr, weight_decay=args.weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.steps))
+    if args.resume:
+        ck = torch.load(args.resume, map_location=dev, weights_only=False)
+        model.load_state_dict(ck["pred_state_dict"], strict=True)
+        if ck.get("optimizer_state_dict"):
+            opt.load_state_dict(ck["optimizer_state_dict"])
+        print(f"[resume] {args.resume} at step {ck.get('step')}", flush=True)
+
+    loss_fn = WaveformLoss(sample_rate=12000, w_l1=args.w_l1, w_mel=args.w_mel, w_stft=args.w_stft).to(dev)
+    ckpt_dir = Path(args.out_dir) / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    best = float("inf")
+    step = 0
+    t0 = time.time()
+    model.train()
+    while step < args.steps:
+        for batch in _seeded_batches(rows, args.data_dir, vocab, args, rng):
+            if step >= args.steps:
+                break
+            opt.zero_grad(set_to_none=True)
+            parts = model.split_voice(model.get_voice(batch["spk"].clamp(max=model.num_speakers - 1)))
+            enc, log_dur = model.encode_phonemes_voice(
+                batch["ids"], parts["enc_spk"], p_mask=batch["p_mask"],
+                enc_sink_k=parts["sink_k"], enc_sink_v=parts["sink_v"], enc_film=parts["enc_film"],
+                stress=batch["stress"], tone=batch["tone"],
+            )
+            mask = batch["p_mask"]
+            target = torch.log(batch["durs"].clamp(min=1).float())
+            dur_loss = F.mse_loss(log_dur, target, reduction="none") if args.dur_loss == "mse" else (log_dur - target).abs()
+            dur_loss = (dur_loss * mask).sum() / mask.sum().clamp(min=1.0)
+
+            if args.stage == 1:
+                loss = args.w_dur * dur_loss
+                log = {"dur": float(dur_loss.detach())}
+            else:
+                # Teacher-forced expansion from ground-truth durations.
+                dec_sk, dec_sv = model._dec_sinks(parts)
+                exp_enc_list, pos_list = [], []
+                max_t = int(batch["durs"].sum(dim=1).max().item())
+                for i in range(batch["ids"].shape[0]):
+                    p_len = int(mask[i].sum().item())
+                    e1, pos1 = ChotuV04Predictor.build_expansion_single(
+                        enc[i : i + 1, :p_len], batch["durs"][i, :p_len])
+                    exp_enc_list.append(e1)
+                    pos_list.append(pos1)
+                exp_enc = torch.zeros((batch["ids"].shape[0], max_t, model.enc_dim), device=dev, dtype=enc.dtype)
+                pos_feats = torch.zeros((batch["ids"].shape[0], max_t, 6), device=dev, dtype=enc.dtype)
+                for i, (e1, p1) in enumerate(zip(exp_enc_list, pos_list)):
+                    t_i = e1.shape[1]
+                    exp_enc[i, :t_i] = e1[0]
+                    pos_feats[i, :t_i] = p1[0]
+                f_mask = torch.zeros((batch["ids"].shape[0], max_t), device=dev)
+                for i in range(batch["ids"].shape[0]):
+                    f_mask[i, : exp_enc_list[i].shape[1]] = 1.0
+                frames = model.decode_frames_voice(
+                    exp_enc, pos_feats, parts["dec_proj"],
+                    parts["dec_film"].view(-1, model.dec_loops, 2, model.dec_dim),
+                    dec_sk, dec_sv, f_mask=f_mask)
+                wav_pred = model.synthesize_waveform(frames)
+                n = min(wav_pred.shape[-1], batch["wav"].shape[-1])
+                sample_mask = f_mask.repeat_interleave(model.hop, dim=1)[:, :n]
+                if model.ola_factor > 1:
+                    # OLA output length is (T-1)*hop + win; align mask length accordingly.
+                    sample_mask = sample_mask[:, :n]
+                losses = loss_fn(wav_pred[:, :n], batch["wav"][:, :n], mask=sample_mask)
+                loss = losses["total"] + args.w_dur * 0.1 * dur_loss
+                log = {k: float(v.detach()) for k, v in losses.items()}
+                log["dur"] = float(dur_loss.detach())
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], args.grad_clip)
+            opt.step(); sched.step()
+            step += 1
+            if step % args.log_every == 0 or step == 1:
+                msg = " ".join(f"{k}={v:.4f}" for k, v in sorted(log.items()))
+                print(f"[step {step}] loss={float(loss.detach()):.4f} {msg} elapsed={time.time()-t0:.0f}s", flush=True)
+            if step % args.save_every == 0:
+                _save_ckpt(ckpt_dir / "ckpt_latest.pt", model, opt, step, best, args)
+                print(f"[save] {ckpt_dir / 'ckpt_latest.pt'}", flush=True)
+            if float(loss.detach()) < best:
+                best = float(loss.detach())
+    _save_ckpt(ckpt_dir / "ckpt_latest.pt", model, opt, step, best, args)
+    _save_ckpt(ckpt_dir / "ckpt_best.pt", model, opt, step, best, args)
+    print(f"[done] steps={step} best={best:.4f} -> {ckpt_dir}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -25,7 +25,8 @@ dependencies = [
 onnx = ["onnxruntime>=1.18", "numpy>=1.26", "huggingface_hub>=0.24", "sounddevice>=0.4.6"]
 torch = ["torch>=2.2", "numpy>=1.26", "huggingface_hub>=0.24", "sounddevice>=0.4.6"]
 play = ["sounddevice>=0.4.6", "numpy>=1.26"]
-data = ["soundfile>=0.12", "numpy>=1.26", "kokoro>=0.9", "tqdm>=4.66"]
+data = ["soundfile>=0.12", "numpy>=1.26", "kokoro>=0.9", "tqdm>=4.66", "scipy>=1.11"]
+v04 = ["torch>=2.2", "numpy>=1.26", "soundfile>=0.12", "scipy>=1.11"]
 export = ["onnx>=1.16", "onnxruntime>=1.18", "torch>=2.2", "numpy>=1.26", "huggingface_hub>=0.24"]
 all = [
   "onnx>=1.16",
