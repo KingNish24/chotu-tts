@@ -160,7 +160,9 @@ def _espeak_lib() -> ctypes.CDLL | None:
             lib.espeak_Initialize.restype = ctypes.c_int
             lib.espeak_SetVoiceByName.argtypes = [ctypes.c_char_p]
             lib.espeak_SetVoiceByName.restype = ctypes.c_int
-            lib.espeak_SynthCallback.argtypes = [_SYNTH_CB] if hasattr(lib, "espeak_SynthCallback") else [_SYNTH_CB]
+            if hasattr(lib, "espeak_SetSynthCallback"):
+                lib.espeak_SetSynthCallback.argtypes = [_SYNTH_CB]
+                lib.espeak_SetSynthCallback.restype = ctypes.c_int
             lib.espeak_Synth.argtypes = [
                 ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint, ctypes.c_int,
                 ctypes.POINTER(ctypes.c_uint), ctypes.c_void_p,
