@@ -32,10 +32,51 @@ from training.v04.dataset12k import build_batch, load_manifest, load_sample_12k,
 from training.v04.losses_wave import WaveformLoss
 
 
+def _crop_sample(s, crop_frames: int, rng):
+    """Phoneme-aligned random frame crop for stage-2 waveform training.
+
+    Keeps BOS/EOS semantics simple: interior crops drop specials, which is
+    fine for waveform supervision (encoder still sees the cropped phonemes).
+    Returns a new Sample12k whose durs sum to <= crop_frames (+ boundary pad).
+    """
+    from training.v04.dataset12k import Sample12k
+
+    if crop_frames <= 0 or s.frames <= crop_frames:
+        return s
+    durs = np.asarray(s.durs, dtype=np.int64)
+    bounds = np.concatenate([[0], np.cumsum(durs)])  # bounds[p] = frame of phoneme p start
+    starts = bounds[:-1]
+    cands = np.flatnonzero(starts <= s.frames - crop_frames)
+    if cands.size == 0:
+        return s
+    p0 = int(cands[rng.integers(0, cands.size)])
+    # smallest p1 with bounds[p1] - bounds[p0] >= crop_frames
+    rel = bounds[p0:] - bounds[p0]
+    p1rel = int(np.searchsorted(rel, crop_frames, side="left"))
+    p1 = min(len(durs), p0 + max(1, p1rel))
+    if p1 <= p0:
+        return s
+    new_durs = durs[p0:p1].copy()
+    total = int(new_durs.sum())
+    if total > crop_frames:
+        excess = total - crop_frames
+        trim = min(excess, int(new_durs[-1]) - 1)
+        new_durs[-1] -= trim
+        total = int(new_durs.sum())
+    f0, f1 = int(bounds[p0]), int(bounds[p0] + total)
+    wav = np.asarray(s.wav, dtype=np.float32)[f0 * 150 : f1 * 150]
+    return Sample12k(
+        ids=np.asarray(s.ids)[p0:p1], stress=np.asarray(s.stress)[p0:p1],
+        tone=np.asarray(s.tone)[p0:p1], durs=new_durs, wav=wav,
+        spk_id=int(s.spk_id), frames=int(total),
+    )
+
+
 def _seeded_batches(rows, data_dir, vocab, args, rng):
     # ``rows`` may be Sample12k objects (precomputed cache) or manifest dicts.
     from training.v04.dataset12k import Sample12k
 
+    crop = int(getattr(args, "crop_frames", 0) or 0) if getattr(args, "stage", 1) == 2 else 0
     order = rng.permutation(len(rows))
     for start in range(0, len(order), args.batch_size):
         idx = order[start : start + args.batch_size]
@@ -43,7 +84,7 @@ def _seeded_batches(rows, data_dir, vocab, args, rng):
         for i in idx:
             item = rows[int(i)]
             if isinstance(item, Sample12k):
-                samples.append(item)
+                samples.append(_crop_sample(item, crop, rng) if crop else item)
                 continue
             s = load_sample_12k(item, data_dir, vocab, lang=args.lang,
                                   use_espeak_durations=not args.uniform_durations)
@@ -120,6 +161,7 @@ def main() -> None:
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--max-rows", type=int, default=0, help="Cap manifest rows (0 = all)")
     ap.add_argument("--cache-dir", default=None, help="Precomputed .npz cache from prep12k (fast path)")
+    ap.add_argument("--crop-frames", type=int, default=0, help="Stage-2 phoneme-aligned crop in 80Hz frames (0=full utterance)")
     args = ap.parse_args()
 
     if args.threads:
@@ -130,9 +172,9 @@ def main() -> None:
 
     if args.cache_dir:
         rows = _load_cache(args.cache_dir)
+        print(f"[cache] loaded {len(rows)} samples from {args.cache_dir}", flush=True)
     elif not args.manifest:
         ap.error("--manifest is required when --cache-dir is not given")
-        print(f"[cache] loaded {len(rows)} samples from {args.cache_dir}", flush=True)
     else:
         rows = load_manifest(args.manifest)
         if args.voice:
