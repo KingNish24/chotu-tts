@@ -73,9 +73,10 @@ def main() -> None:
     ap.add_argument("--id", default="1342", help="Gutenberg ebook id (default 1342 = Pride and Prejudice)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--max", type=int, default=1500)
+    ap.add_argument("--skip", type=int, default=0, help="Skip first N sentences (e.g. editorial introduction)")
     args = ap.parse_args()
     text = fetch_text(args.id)
-    sents = extract_sentences(text)[: args.max]
+    sents = extract_sentences(text)[args.skip : args.skip + args.max]
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", encoding="utf-8") as f:
