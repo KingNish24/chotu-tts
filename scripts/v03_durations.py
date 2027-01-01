@@ -91,11 +91,37 @@ def redistribute(src_durs: list[int], mapping: list[int]) -> list[int]:
     return out
 
 
+def rescale_to_total(durs: list[int], total: int) -> list[int]:
+    """Scale ``durs`` so they sum exactly to ``total`` (min 1 per token).
+
+    V03's duration head systematically undershoots the real audio length
+    (measured ~0.85x), so we stretch the redistributed labels to fill the
+    utterance's actual 80 Hz frame count. Proportions between phonemes are
+    preserved.
+    """
+    n = len(durs)
+    if n == 0 or total <= 0:
+        return durs
+    arr = [max(1, int(d)) for d in durs]
+    s = sum(arr)
+    if s == 0:
+        return arr
+    scaled = [max(1, int(round(d * total / s))) for d in arr]
+    # Fix the rounding drift on the largest token.
+    diff = total - sum(scaled)
+    if diff != 0:
+        idx = max(range(n), key=lambda k: scaled[k])
+        scaled[idx] = max(1, scaled[idx] + diff)
+    return scaled
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Extract + align V03 durations to v04 tokens")
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=50)
+    ap.add_argument("--no-rescale", action="store_true",
+                    help="Keep raw V03 totals instead of stretching to the audio frame count")
     ap.add_argument("--lang", default="en-us")
     args = ap.parse_args()
 
@@ -128,12 +154,16 @@ def main() -> None:
 
             mapping = align_streams(v3_kept, v4_base)
             mapped = redistribute(v3_durs, mapping)
+            gt_total = int(round(float(r.get("dur", 0.0)) * 80))
+            if not args.no_rescale and gt_total > 0:
+                mapped = rescale_to_total(mapped, gt_total)
             rec = {
                 "id": r.get("file"), "text": text,
                 "v03_ipa": v3_kept, "v03_durs": v3_durs, "v03_total": int(sum(v3_durs)),
                 "v04_ipa": v4_base, "v04_ids": v4_ids, "v04_stress": v4_stress,
                 "mapped_durs": mapped, "mapped_total": int(sum(mapped)),
-                "gt_total": int(r.get("dur", 0.0) * 80),
+                "gt_total": gt_total,
+                "rescaled": not args.no_rescale,
             }
             f.write(json.dumps(rec) + "\n")
             stats["rows"] += 1
