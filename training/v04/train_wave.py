@@ -140,6 +140,8 @@ def _apply_freezing(model: ChotuV04Predictor, stage: int) -> list[str]:
     for n, p in model.named_parameters():
         if stage == 1:
             p.requires_grad = n.startswith(prefixes_s1)
+        elif stage == 3:  # joint: everything trains together
+            p.requires_grad = True
         else:  # stage 2: waveform path (keep encoder/dur trained in S1 frozen by default)
             p.requires_grad = n.startswith(("dec_in.", "decoder.", "wave_out.", "voice_table"))
         name2train[n] = p.requires_grad
@@ -166,7 +168,8 @@ def main() -> None:
     ap.add_argument("--data-dir", default=".")
     ap.add_argument("--voice", default=None, help="Filter manifest to this voice (prototype: single speaker)")
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--stage", type=int, choices=[1, 2], default=2)
+    ap.add_argument("--stage", type=int, choices=[1, 2, 3], default=2,
+                    help="1=duration path, 2=waveform path (encoder frozen), 3=joint all-params")
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1e-4)
@@ -288,7 +291,7 @@ def main() -> None:
             if args.stage == 1:
                 loss = args.w_dur * dur_loss
                 log = {"dur": float(dur_loss.detach())}
-            else:
+            else:  # stage 2 (waveform, encoder frozen) or stage 3 (joint, everything)
                 # Teacher-forced expansion from ground-truth durations.
                 dec_sk, dec_sv = model._dec_sinks(parts)
                 exp_enc_list, pos_list = [], []
