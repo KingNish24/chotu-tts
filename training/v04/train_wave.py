@@ -94,15 +94,28 @@ def _seeded_batches(rows, data_dir, vocab, args, rng):
             yield build_batch(samples, vocab["PAD"], device=args.device)
 
 
-def _load_cache(cache_dir: str) -> list:
+def _load_cache(cache_dir: str, v03_durs: dict[str, list[int]] | None = None) -> list:
     from training.v04.dataset12k import Sample12k
 
     out = []
+    n_over = 0
     for path in sorted(Path(cache_dir).glob("*.npz")):
         z = np.load(path)
+        durs = z["durs"]
+        if v03_durs and path.stem in v03_durs:
+            cand = np.asarray(v03_durs[path.stem], dtype=np.int64)
+            # V03 mapping covers the phoneme ids (BOS/EOS included in both).
+            if cand.size == len(durs):
+                durs = cand
+                n_over += 1
+            elif cand.size == len(durs) - 2:
+                durs = np.concatenate(([1], cand, [1]))
+                n_over += 1
         out.append(Sample12k(ids=z["ids"], stress=z["stress"], tone=z["tone"],
-                             durs=z["durs"], wav=z["wav"], spk_id=int(z["spk_id"]),
+                             durs=durs, wav=z["wav"], spk_id=int(z["spk_id"]),
                              frames=int(z["frames"])))
+    if v03_durs:
+        print(f"[v03-durs] overrode durations for {n_over}/{len(out)} samples", flush=True)
     return out
 
 
@@ -120,7 +133,10 @@ def _save_ckpt(path: Path, model, opt, step, best, args) -> None:
 
 def _apply_freezing(model: ChotuV04Predictor, stage: int) -> list[str]:
     name2train: dict[str, bool] = {}
-    prefixes_s1 = ("emb.", "stress_emb.", "tone_emb.", "voice_table", "encoder.", "dur_head.")
+    prefixes_s1 = (
+        "emb.", "stress_emb.", "tone_emb.", "voice_table", "encoder.",
+        "dur_head.", "trunk.", "stress_head.",
+    )
     for n, p in model.named_parameters():
         if stage == 1:
             p.requires_grad = n.startswith(prefixes_s1)
@@ -128,6 +144,20 @@ def _apply_freezing(model: ChotuV04Predictor, stage: int) -> list[str]:
             p.requires_grad = n.startswith(("dec_in.", "decoder.", "wave_out.", "voice_table"))
         name2train[n] = p.requires_grad
     return [n for n, t in name2train.items() if t]
+
+
+def _load_v03_duration_cache(path: str) -> dict[str, list[int]]:
+    """Map file stem -> rescaled V03 per-phoneme durations."""
+    out: dict[str, list[int]] = {}
+    for line in Path(path).open(encoding="utf-8"):
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        stem = Path(str(r.get("id", ""))).stem
+        durs = r.get("mapped_durs")
+        if stem and durs:
+            out[stem] = [int(x) for x in durs]
+    return out
 
 
 def main() -> None:
@@ -164,6 +194,9 @@ def main() -> None:
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--max-rows", type=int, default=0, help="Cap manifest rows (0 = all)")
     ap.add_argument("--cache-dir", default=None, help="Precomputed .npz cache from prep12k (fast path)")
+    ap.add_argument("--v03-durations", default=None,
+                    help="JSONL of aligned V03 durations (scripts/v03_durations.py); overrides cached durs")
+    ap.add_argument("--w-stress", type=float, default=0.0, help="CE weight for the stress head (0 = off)")
     ap.add_argument("--crop-frames", type=int, default=0, help="Stage-2 phoneme-aligned crop in 80Hz frames (0=full utterance)")
     args = ap.parse_args()
 
@@ -173,8 +206,9 @@ def main() -> None:
     rng = np.random.default_rng(args.seed)
     dev = args.device
 
+    v03_durs = _load_v03_duration_cache(args.v03_durations) if args.v03_durations else None
     if args.cache_dir:
-        rows = _load_cache(args.cache_dir)
+        rows = _load_cache(args.cache_dir, v03_durs=v03_durs)
         print(f"[cache] loaded {len(rows)} samples from {args.cache_dir}", flush=True)
     elif not args.manifest:
         ap.error("--manifest is required when --cache-dir is not given")
@@ -252,6 +286,16 @@ def main() -> None:
             if args.stage == 1:
                 loss = args.w_dur * dur_loss
                 log = {"dur": float(dur_loss.detach())}
+                if args.w_stress > 0:
+                    logits = model.predict_stress(enc)
+                    ce = F.cross_entropy(
+                        logits.reshape(-1, logits.shape[-1]),
+                        batch["stress"].reshape(-1),
+                        reduction="none",
+                    ).view_as(batch["stress"])
+                    ce = (ce * mask).sum() / mask.sum().clamp(min=1.0)
+                    loss = loss + args.w_stress * ce
+                    log["stress_ce"] = float(ce.detach())
             else:
                 # Teacher-forced expansion from ground-truth durations.
                 dec_sk, dec_sv = model._dec_sinks(parts)

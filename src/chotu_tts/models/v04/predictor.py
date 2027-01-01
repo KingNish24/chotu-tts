@@ -477,10 +477,14 @@ class ChotuV04Predictor(nn.Module):
             num_sinks=self.enc_sinks,
         )
         self.dur_hidden = int(c.get("dur_hidden", 128))
-        self.dur_head = nn.Sequential(
+        # Shared trunk feeds both the duration head and the stress head.
+        self.trunk = nn.Sequential(
             nn.Linear(self.enc_dim, self.dur_hidden),
             nn.SiLU(),
             nn.LayerNorm(self.dur_hidden),
+        )
+        self.stress_head = nn.Linear(self.dur_hidden, int(c.get("n_stress", 8)))
+        self.dur_head = nn.Sequential(
             nn.Linear(self.dur_hidden, self.dur_hidden // 2),
             nn.SiLU(),
             nn.Linear(self.dur_hidden // 2, 1),
@@ -616,8 +620,12 @@ class ChotuV04Predictor(nn.Module):
         if p_mask is not None:
             x = x * p_mask.unsqueeze(-1)
         enc = self.encoder(x, sink_k=sk, sink_v=sv, mask=p_mask, film=film)
-        log_dur = self.dur_head(enc).squeeze(-1)
+        log_dur = self.dur_head(self.trunk(enc)).squeeze(-1)
         return enc, log_dur
+
+    def predict_stress(self, enc: torch.Tensor) -> torch.Tensor:
+        """Stress logits [B, P, n_stress] from encoder output."""
+        return self.stress_head(self.trunk(enc))
 
     @staticmethod
     def build_expansion_single(
