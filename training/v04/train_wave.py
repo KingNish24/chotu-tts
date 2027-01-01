@@ -345,9 +345,11 @@ def main() -> None:
                 log = {k: float(v.detach()) for k, v in losses.items()}
                 log["dur"] = float(dur_loss.detach())
                 if disc is not None:
-                    # D step: real/fake forward WITH grad on the discriminator.
-                    wav_gt = batch["wav"][:, :n].float()
-                    wav_fake_d = wav_pred[:, :n].detach().float()
+                    # Memory: disc on a 4800-sample slice only (full crop graph
+                    # + disc graph OOMs the 2GB box).
+                    gn = min(4800, n)
+                    wav_gt = batch["wav"][:, :gn].float()
+                    wav_fake_d = wav_pred[:, :gn].detach().float()
                     r_outs, _ = disc(wav_gt)
                     f_outs, _ = disc(wav_fake_d)
                     d_loss = disc_hinge_loss([o.float() for o in r_outs], [o.float() for o in f_outs])
@@ -357,7 +359,7 @@ def main() -> None:
                     opt_d.step()
                     log["d"] = float(d_loss.detach())
                     # G step: adversarial + feature matching through the same disc.
-                    g_outs, g_fmaps = disc(wav_pred[:, :n].float())
+                    g_outs, g_fmaps = disc(wav_pred[:, :gn].float())
                     with torch.no_grad():
                         _, r_fmaps = disc(wav_gt)
                     l_adv = gen_hinge_loss([o.float() for o in g_outs])
