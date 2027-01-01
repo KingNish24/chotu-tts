@@ -182,6 +182,9 @@ def main() -> None:
     ap.add_argument("--w-stft", type=float, default=1.0)
     ap.add_argument("--w-pitch", type=float, default=0.0, help="Autocorrelation pitch-profile loss weight (0 = off)")
     ap.add_argument("--w-rms", type=float, default=0.0, help="Loudness (RMS) matching loss weight (0 = off)")
+    ap.add_argument("--w-adv", type=float, default=0.0, help="GAN adversarial weight (0 = no GAN)")
+    ap.add_argument("--w-fm", type=float, default=0.0, help="GAN feature-matching weight")
+    ap.add_argument("--disc-lr", type=float, default=4e-4, help="Discriminator lr")
     ap.add_argument("--w-wss", type=float, default=0.0, help="WeSpeaker cosine loss weight (0 = off)")
     ap.add_argument("--w-utmos", type=float, default=0.0, help="UTMOS loss weight (negative MOS scale; 0 = off)")
     ap.add_argument("--perceptual-every", type=int, default=1, help="Apply WSS/UTMOS every N steps (1 = every step)")
@@ -263,6 +266,14 @@ def main() -> None:
 
     loss_fn = WaveformLoss(sample_rate=12000, w_l1=args.w_l1, w_mel=args.w_mel,
                            w_stft=args.w_stft, w_pitch=args.w_pitch, w_rms=args.w_rms).to(dev)
+    disc = None
+    opt_d = None
+    if args.w_adv > 0:
+        from training.discriminators import CombinedDiscriminators, disc_hinge_loss, feature_matching_loss, gen_hinge_loss
+
+        disc = CombinedDiscriminators().to(dev).train()
+        opt_d = torch.optim.AdamW(disc.parameters(), lr=args.disc_lr, weight_decay=0.0)
+        print(f"[gan] disc params={sum(p.numel() for p in disc.parameters()):,} w_adv={args.w_adv} w_fm={args.w_fm}", flush=True)
     perceptual = None
     if args.w_wss > 0 or args.w_utmos > 0:
         from training.perceptual import PerceptualLosses
@@ -328,6 +339,30 @@ def main() -> None:
                 loss = losses["total"] + args.w_dur * 0.1 * dur_loss
                 log = {k: float(v.detach()) for k, v in losses.items()}
                 log["dur"] = float(dur_loss.detach())
+                if disc is not None:
+                    # D step on detached fake, then G adv+feature-matching terms.
+                    wav_gt = batch["wav"][:, :n].float()
+                    with torch.no_grad():
+                        wav_fake_d = wav_pred[:, :n].detach().float()
+                        r_outs, _ = disc(wav_gt)
+                        f_outs, _ = disc(wav_fake_d)
+                    d_loss = disc_hinge_loss([o.float() for o in r_outs], [o.float() for o in f_outs])
+                    opt_d.zero_grad(set_to_none=True)
+                    d_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(disc.parameters(), 1.0)
+                    opt_d.step()
+                    log["d"] = float(d_loss.detach())
+                    g_outs, g_fmaps = disc(wav_pred[:, :n].float())
+                    with torch.no_grad():
+                        _, r_fmaps = disc(wav_gt)
+                    l_adv = gen_hinge_loss([o.float() for o in g_outs])
+                    l_fm = feature_matching_loss(
+                        [[t.float() for t in fm] for fm in g_fmaps],
+                        [[t.float() for t in fm] for fm in r_fmaps],
+                    )
+                    loss = loss + args.w_adv * l_adv + args.w_fm * l_fm
+                    log["adv"] = float(l_adv.detach())
+                    log["fm"] = float(l_fm.detach())
                 if perceptual is not None and (step + 1) % max(args.perceptual_every, 1) == 0:
                     # Memory: perceptual backprop through the 392MB UTMOS model on
                     # 4x192-frame crops OOMs the 2GB box. Take the first valid
