@@ -55,23 +55,17 @@ def logmel(wav: torch.Tensor, n_fft: int = N_FFT, hop: int = HOP, n_mels: int = 
 
 def griffin_lim_from_logmel(logmel: torch.Tensor, n_fft: int = N_FFT, hop: int = HOP,
                             n_mels: int = N_MELS, sr: int = SR, n_iters: int = 60) -> torch.Tensor:
-    """[B,T,n_mels] log-mel -> [B,S] waveform via mel-domain Griffin-Lim.
-
-    Alternates: istft with current phase -> stft -> correct magnitude by the
-    mel-domain ratio (target_mel / current_mel) -> keep new phase. This avoids
-    the ill-conditioned mel pseudo-inverse (which blows up).
-    """
+    """[B,T,n_mels] log-mel -> [B,S] waveform via Griffin-Lim phase reconstruction."""
     bsz, t_frames, _ = logmel.shape
     target_mel = logmel.clamp(min=-12.0, max=8.0)
     fb = mel_filterbank(sr, n_fft, n_mels).to(device=logmel.device, dtype=logmel.dtype)
     win = torch.hann_window(n_fft, device=logmel.device, dtype=logmel.dtype)
     length = (t_frames - 1) * hop + n_fft
-    # Frame count that stft(center=True) will produce for `length` samples.
     t_stft = length // hop + 1
-    # Start with a flat magnitude derived from the mel energy (safe scale),
-    # padded to the stft frame count.
-    mel_energy = torch.exp(target_mel).mean(dim=-1, keepdim=True)  # [B,T,1]
-    mag = mel_energy.sqrt().transpose(1, 2).expand(-1, n_fft // 2 + 1, -1).clone()
+    # Magnitude from mel via pinv of the mel filterbank, clamped to sane range.
+    pinv = torch.linalg.pinv(fb)  # [F, M]
+    power = torch.matmul(torch.exp(target_mel), pinv.t()).clamp(min=1e-10)  # [B,T,F]
+    mag = power.sqrt().transpose(1, 2)  # [B,F,T]
     if mag.shape[-1] < t_stft:
         mag = torch.nn.functional.pad(mag, (0, t_stft - mag.shape[-1]))
     mag = mag[..., :t_stft]
@@ -80,23 +74,11 @@ def griffin_lim_from_logmel(logmel: torch.Tensor, n_fft: int = N_FFT, hop: int =
         spec = torch.complex(mag * torch.cos(angles), mag * torch.sin(angles))
         wav = torch.istft(spec, n_fft, hop_length=hop, window=win, length=length)
         spec2 = torch.stft(wav, n_fft, hop_length=hop, window=win, return_complex=True)
-        power2 = spec2.real.pow(2) + spec2.imag.pow(2)  # [B,F,T_stft]
-        mel2 = torch.matmul(fb, power2).clamp(min=1e-8)  # [B,M,T_stft]
-        # Ratio correction in mel domain: push magnitude toward target mel.
-        tm = target_mel
-        if tm.shape[1] < mel2.shape[-1]:
-            tm = torch.nn.functional.pad(tm, (0, 0, 0, mel2.shape[-1] - tm.shape[1]))
-        tm = tm[:, : mel2.shape[-1]]
-        ratio = (torch.exp(tm).transpose(1, 2) / mel2).clamp(max=10.0)
-        # Scale each frequency bin by the mel-ratio projected back.
-        # ratio is [B,M,T]; fb is [M,F] -> scale = fb^T @ ratio = [B,F,T].
-        scale = torch.matmul(fb.t(), ratio)
-        mag = mag * scale.clamp(0.1, 10.0).sqrt()
-        angles = torch.angle(spec2)
+        angles = torch.angle(spec2)[..., :t_stft]
+        if angles.shape[-1] < t_stft:
+            angles = torch.nn.functional.pad(angles, (0, t_stft - angles.shape[-1]))
     spec = torch.complex(mag * torch.cos(angles), mag * torch.sin(angles))
     wav = torch.istft(spec, n_fft, hop_length=hop, window=win, length=length)
-    # Normalise loudness: the mel-domain ratio loop leaves an arbitrary global
-    # scale. Rescale to a fixed RMS that matches typical 12 kHz speech (~0.085).
     rms = wav.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-6)
     wav = wav * (0.085 / rms)
     return wav.clamp(-0.99, 0.99)
