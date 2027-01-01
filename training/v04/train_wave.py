@@ -345,18 +345,18 @@ def main() -> None:
                 log = {k: float(v.detach()) for k, v in losses.items()}
                 log["dur"] = float(dur_loss.detach())
                 if disc is not None:
-                    # D step on detached fake, then G adv+feature-matching terms.
+                    # D step: real/fake forward WITH grad on the discriminator.
                     wav_gt = batch["wav"][:, :n].float()
-                    with torch.no_grad():
-                        wav_fake_d = wav_pred[:, :n].detach().float()
-                        r_outs, _ = disc(wav_gt)
-                        f_outs, _ = disc(wav_fake_d)
+                    wav_fake_d = wav_pred[:, :n].detach().float()
+                    r_outs, _ = disc(wav_gt)
+                    f_outs, _ = disc(wav_fake_d)
                     d_loss = disc_hinge_loss([o.float() for o in r_outs], [o.float() for o in f_outs])
                     opt_d.zero_grad(set_to_none=True)
                     d_loss.backward()
                     torch.nn.utils.clip_grad_norm_(disc.parameters(), 1.0)
                     opt_d.step()
                     log["d"] = float(d_loss.detach())
+                    # G step: adversarial + feature matching through the same disc.
                     g_outs, g_fmaps = disc(wav_pred[:, :n].float())
                     with torch.no_grad():
                         _, r_fmaps = disc(wav_gt)
