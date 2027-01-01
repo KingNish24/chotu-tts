@@ -95,4 +95,8 @@ def griffin_lim_from_logmel(logmel: torch.Tensor, n_fft: int = N_FFT, hop: int =
         angles = torch.angle(spec2)
     spec = torch.complex(mag * torch.cos(angles), mag * torch.sin(angles))
     wav = torch.istft(spec, n_fft, hop_length=hop, window=win, length=length)
-    return wav
+    # Normalise loudness: the mel-domain ratio loop leaves an arbitrary global
+    # scale. Rescale to a fixed RMS that matches typical 12 kHz speech (~0.085).
+    rms = wav.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-6)
+    wav = wav * (0.085 / rms)
+    return wav.clamp(-0.99, 0.99)
