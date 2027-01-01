@@ -49,34 +49,45 @@ def v03_durations(model, ids: list[int]) -> list[int]:
     return [int(x) for x in durs.tolist()]
 
 
-def align_streams(src: str, dst: str) -> list[tuple[int, int]]:
-    """Map each dst index to a src index (proportional over gaps)."""
+def align_streams(src: str, dst: str) -> list[int]:
+    """Map each dst index to a src index (clamped, proportional over gaps).
+
+    Every returned index is a valid ``range(len(src))`` entry so downstream
+    sharing is always in bounds.
+    """
+    n_src = len(src)
+    if n_src == 0:
+        return [0] * len(dst)
     sm = difflib.SequenceMatcher(a=src, b=dst, autojunk=False)
     out = [0] * len(dst)
     for tag, i0, i1, j0, j1 in sm.get_opcodes():
         if tag == "equal":
             for k in range(j1 - j0):
-                out[j0 + k] = i0 + k
-        else:
-            # Spread dst span uniformly over the src span.
-            n_s, n_d = max(i1 - i0, 1), max(j1 - j0, 1)
-            for k in range(j1 - j0):
-                out[j0 + k] = i0 + min(n_s - 1, (k * n_s) // n_d)
+                out[j0 + k] = min(n_src - 1, i0 + k)
+            continue
+        # Non-equal span: distribute dst tokens across the src span.
+        n_s = max(i1 - i0, 1)
+        n_d = max(j1 - j0, 1)
+        for k in range(j1 - j0):
+            rel = (k * n_s) // n_d if i1 > i0 else 0
+            idx = i0 + rel
+            if i1 == i0:
+                # pure insert: borrow from nearest src neighbour
+                idx = min(n_src - 1, max(0, i0 - 1))
+            out[j0 + k] = min(n_src - 1, max(0, idx))
     return out
 
 
-def redistribute(src_durs: list[int], mapping: list[tuple[int, int]]) -> list[int]:
+def redistribute(src_durs: list[int], mapping: list[int]) -> list[int]:
     """Give each dst token a share of its mapped src duration."""
-    n = len(mapping)
-    acc = [0] * n
+    n = len(src_durs)
     cnt = [0] * n
-    for j, i in enumerate(mapping):
-        acc[j] = src_durs[i]
+    for i in mapping:
         cnt[i] += 1
     out = []
     for j, i in enumerate(mapping):
         share = cnt[i] if cnt[i] > 0 else 1
-        out.append(max(1, int(round(acc[j] / share))))
+        out.append(max(1, int(round(src_durs[i] / share))))
     return out
 
 
