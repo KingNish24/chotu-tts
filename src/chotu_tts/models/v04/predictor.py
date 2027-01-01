@@ -467,6 +467,15 @@ class ChotuV04Predictor(nn.Module):
         self.stress_emb = nn.Embedding(int(c.get("n_stress", 8)), self.enc_dim)
         self.tone_emb = nn.Embedding(int(c.get("n_tone", 6)), self.enc_dim)
         self.voice_table = nn.Parameter(torch.randn(self.num_speakers, self.layout.total) * 0.05)
+        # Stress fusion mode: "add" = emb + stress_emb (default, free);
+        # "concat" = Linear(cat(emb, stress_emb)) learned mixing.
+        self.stress_fusion = str(c.get("stress_fusion", "add"))
+        self.stress_dim = int(c.get("stress_dim", 16))
+        if self.stress_fusion == "concat":
+            self.stress_emb = nn.Embedding(int(c.get("n_stress", 8)), self.stress_dim)
+            self.phon_in = nn.Linear(self.enc_dim + self.stress_dim, self.enc_dim)
+        elif self.stress_fusion != "add":
+            raise ValueError(f"unknown stress_fusion: {self.stress_fusion!r}")
 
         self.encoder = LoopedXSASWABlockV04(
             self.enc_dim,
@@ -477,14 +486,10 @@ class ChotuV04Predictor(nn.Module):
             num_sinks=self.enc_sinks,
         )
         self.dur_hidden = int(c.get("dur_hidden", 128))
-        # Shared trunk feeds both the duration head and the stress head.
-        self.trunk = nn.Sequential(
+        self.dur_head = nn.Sequential(
             nn.Linear(self.enc_dim, self.dur_hidden),
             nn.SiLU(),
             nn.LayerNorm(self.dur_hidden),
-        )
-        self.stress_head = nn.Linear(self.dur_hidden, int(c.get("n_stress", 8)))
-        self.dur_head = nn.Sequential(
             nn.Linear(self.dur_hidden, self.dur_hidden // 2),
             nn.SiLU(),
             nn.Linear(self.dur_hidden // 2, 1),
@@ -537,6 +542,8 @@ class ChotuV04Predictor(nn.Module):
             "frame_rate_hz": 80,
             "hop": self.hop,
             "sample_rate": self.sample_rate,
+            "stress_fusion": self.stress_fusion,
+            "stress_dim": self.stress_dim,
             "wave_head": self.wave_head,
             "n_chunks": self.n_chunks,
             "chunk_in": self.chunk_in,
@@ -612,20 +619,20 @@ class ChotuV04Predictor(nn.Module):
         film = None
         if enc_film is not None:
             film = enc_film.view(bsz, self.enc_loops, 2, self.enc_dim)
-        x = self.emb(ids) + enc_spk.unsqueeze(1)
-        if stress is not None:
-            x = x + self.stress_emb(stress)
+        if self.stress_fusion == "concat" and stress is not None:
+            x = self.phon_in(torch.cat((self.emb(ids), self.stress_emb(stress)), dim=-1))
+        else:
+            x = self.emb(ids)
+            if stress is not None:
+                x = x + self.stress_emb(stress)
+        x = x + enc_spk.unsqueeze(1)
         if tone is not None:
             x = x + self.tone_emb(tone)
         if p_mask is not None:
             x = x * p_mask.unsqueeze(-1)
         enc = self.encoder(x, sink_k=sk, sink_v=sv, mask=p_mask, film=film)
-        log_dur = self.dur_head(self.trunk(enc)).squeeze(-1)
+        log_dur = self.dur_head(enc).squeeze(-1)
         return enc, log_dur
-
-    def predict_stress(self, enc: torch.Tensor) -> torch.Tensor:
-        """Stress logits [B, P, n_stress] from encoder output."""
-        return self.stress_head(self.trunk(enc))
 
     @staticmethod
     def build_expansion_single(

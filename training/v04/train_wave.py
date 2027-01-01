@@ -135,7 +135,7 @@ def _apply_freezing(model: ChotuV04Predictor, stage: int) -> list[str]:
     name2train: dict[str, bool] = {}
     prefixes_s1 = (
         "emb.", "stress_emb.", "tone_emb.", "voice_table", "encoder.",
-        "dur_head.", "trunk.", "stress_head.",
+        "dur_head.", "phon_in.",
     )
     for n, p in model.named_parameters():
         if stage == 1:
@@ -196,7 +196,8 @@ def main() -> None:
     ap.add_argument("--cache-dir", default=None, help="Precomputed .npz cache from prep12k (fast path)")
     ap.add_argument("--v03-durations", default=None,
                     help="JSONL of aligned V03 durations (scripts/v03_durations.py); overrides cached durs")
-    ap.add_argument("--w-stress", type=float, default=0.0, help="CE weight for the stress head (0 = off)")
+    ap.add_argument("--stress-fusion", choices=["add", "concat"], default="add",
+                    help="How stress combines with the phoneme embedding")
     ap.add_argument("--crop-frames", type=int, default=0, help="Stage-2 phoneme-aligned crop in 80Hz frames (0=full utterance)")
     args = ap.parse_args()
 
@@ -229,6 +230,7 @@ def main() -> None:
         "num_speakers": args.num_speakers,
         "wave_head": args.wave_head,
         "ola_factor": args.ola_factor,
+        "stress_fusion": args.stress_fusion,
     }
     model = ChotuV04Predictor(cfg).to(dev)
     if args.init:
@@ -286,16 +288,6 @@ def main() -> None:
             if args.stage == 1:
                 loss = args.w_dur * dur_loss
                 log = {"dur": float(dur_loss.detach())}
-                if args.w_stress > 0:
-                    logits = model.predict_stress(enc)
-                    ce = F.cross_entropy(
-                        logits.reshape(-1, logits.shape[-1]),
-                        batch["stress"].reshape(-1),
-                        reduction="none",
-                    ).view_as(batch["stress"])
-                    ce = (ce * mask).sum() / mask.sum().clamp(min=1.0)
-                    loss = loss + args.w_stress * ce
-                    log["stress_ce"] = float(ce.detach())
             else:
                 # Teacher-forced expansion from ground-truth durations.
                 dec_sk, dec_sv = model._dec_sinks(parts)
