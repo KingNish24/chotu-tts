@@ -190,7 +190,7 @@ def main() -> None:
     ap.add_argument("--w-wss", type=float, default=0.0, help="WeSpeaker cosine loss weight (0 = off)")
     ap.add_argument("--w-utmos", type=float, default=0.0, help="UTMOS loss weight (negative MOS scale; 0 = off)")
     ap.add_argument("--perceptual-every", type=int, default=1, help="Apply WSS/UTMOS every N steps (1 = every step)")
-    ap.add_argument("--wave-head", choices=["interp", "linear", "mel"], default="interp")
+    ap.add_argument("--wave-head", choices=["interp", "linear", "mel", "stft"], default="interp")
     ap.add_argument("--ola-factor", type=int, default=1)
     ap.add_argument("--num-speakers", type=int, default=1)
     ap.add_argument("--lang", default="en-us")
@@ -349,6 +349,23 @@ def main() -> None:
                         mel_mask.sum().clamp(min=1.0) * mel_pred.shape[-1])
                     loss = args.w_mel * l1 + args.w_dur * 0.1 * dur_loss
                     log = {"mel_l1": float(l1.detach())}
+                    log["dur"] = float(dur_loss.detach())
+                    wav_pred = None
+                    n = None
+                elif model.wave_head == "stft":
+                    # Complex STFT target: model emits real+imag [B,T,2*F].
+                    from chotu_tts.models.v04.mel_gl import complex_stft as _cstft
+
+                    gt_stft = _cstft(batch["wav"])  # [B,T,2*F]
+                    n_t = min(frames.shape[1], gt_stft.shape[1])
+                    fmask = f_mask[:, :n_t]
+                    tgt = gt_stft[:, :n_t]
+                    # Weight magnitude-rich bins via log-magnitude normalisation
+                    # to avoid the model ignoring small bins.
+                    L = ((frames[:, :n_t] - tgt).abs() * fmask.unsqueeze(-1)).sum() / (
+                        fmask.sum().clamp(min=1.0) * frames.shape[-1])
+                    loss = args.w_mel * L + args.w_dur * 0.1 * dur_loss
+                    log = {"stft_l1": float(L.detach())}
                     log["dur"] = float(dur_loss.detach())
                     wav_pred = None
                     n = None

@@ -53,6 +53,31 @@ def logmel(wav: torch.Tensor, n_fft: int = N_FFT, hop: int = HOP, n_mels: int = 
     return torch.log(mel.clamp(min=1e-5)).transpose(1, 2)
 
 
+def complex_stft(wav: torch.Tensor, n_fft: int = N_FFT, hop: int = HOP) -> torch.Tensor:
+    """[B,S] 12 kHz wav -> [B,T,2*(n_fft//2+1)] real+imag STFT target.
+
+    Layout per frame: [real(f) for f in 0..F-1, imag(f) for f in 0..F-1].
+    """
+    win = torch.hann_window(n_fft, device=wav.device, dtype=wav.dtype)
+    spec = torch.stft(wav, n_fft, hop_length=hop, window=win, return_complex=True)
+    bsz, n_freq, t_len = spec.shape
+    return torch.cat((spec.real, spec.imag), dim=1).transpose(1, 2).contiguous()
+
+
+def istft_from_complex(frames: torch.Tensor, n_fft: int = N_FFT, hop: int = HOP,
+                       t_target: int | None = None) -> torch.Tensor:
+    """[B,T,2*F] real+imag frames -> [B,S] waveform via istft (no GL needed)."""
+    bsz, t_len, _ = frames.shape
+    n_freq = frames.shape[-1] // 2
+    re = frames[:, :, :n_freq].transpose(1, 2)
+    im = frames[:, :, n_freq:].transpose(1, 2)
+    spec = torch.complex(re, im)
+    win = torch.hann_window(n_fft, device=frames.device, dtype=frames.dtype)
+    length = t_target if t_target is not None else (t_len - 1) * hop + n_fft
+    wav = torch.istft(spec, n_fft, hop_length=hop, window=win, length=length)
+    return wav
+
+
 def griffin_lim_from_logmel(logmel: torch.Tensor, n_fft: int = N_FFT, hop: int = HOP,
                             n_mels: int = N_MELS, sr: int = SR, n_iters: int = 60) -> torch.Tensor:
     """[B,T,n_mels] log-mel -> [B,S] waveform via Griffin-Lim phase reconstruction."""

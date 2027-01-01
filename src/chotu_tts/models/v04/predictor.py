@@ -508,6 +508,11 @@ class ChotuV04Predictor(nn.Module):
         if self.wave_head == "mel":
             self.frames_out = self.n_mels
             self.wave_out = nn.Linear(self.dec_dim, self.n_mels)
+        elif self.wave_head == "stft":
+            # complex STFT: real+imag of n_fft//2+1 bins
+            self.n_freq = int(c.get("n_fft", 1024)) // 2 + 1
+            self.frames_out = 2 * self.n_freq
+            self.wave_out = nn.Linear(self.dec_dim, self.frames_out)
         else:
             self.frames_out = self.hop * self.ola_factor
             self.wave_out = WaveformHead(
@@ -726,6 +731,10 @@ class ChotuV04Predictor(nn.Module):
             from .mel_gl import griffin_lim_from_logmel
 
             return griffin_lim_from_logmel(frames, n_iters=gl_iters)
+        if self.wave_head == "stft":
+            from .mel_gl import istft_from_complex
+
+            return istft_from_complex(frames)
         return chunk_interp_to_waveform(frames, hop=self.hop, ola_factor=self.ola_factor)
 
     def infer_single(
