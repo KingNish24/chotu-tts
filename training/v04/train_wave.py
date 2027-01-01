@@ -287,7 +287,14 @@ def main() -> None:
                 log = {k: float(v.detach()) for k, v in losses.items()}
                 log["dur"] = float(dur_loss.detach())
                 if perceptual is not None and (step + 1) % max(args.perceptual_every, 1) == 0:
-                    perc = perceptual(wav_pred[:, :n].float(), batch["wav"][:, :n].float(), 12000)
+                    # Memory: perceptual backprop through the 392MB UTMOS model on
+                    # 4x192-frame crops OOMs the 2GB box. Take the first valid
+                    # slice of one sample only (~0.4s), stream it through the
+                    # frozen scorers, and detach so the main graph is freed first.
+                    pv_len = min(4800, n)
+                    pv_fake = wav_pred[0, :pv_len].float()
+                    pv_real = batch["wav"][0, :pv_len].float()
+                    perc = perceptual(pv_fake.unsqueeze(0), pv_real.unsqueeze(0), 12000)
                     for pk, pv in perc.items():
                         w = args.w_wss if pk == "wss" else args.w_utmos
                         loss = loss + w * pv.float()
