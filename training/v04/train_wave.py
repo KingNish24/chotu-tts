@@ -180,6 +180,8 @@ def main() -> None:
     ap.add_argument("--w-l1", type=float, default=1.0)
     ap.add_argument("--w-mel", type=float, default=15.0)
     ap.add_argument("--w-stft", type=float, default=1.0)
+    ap.add_argument("--w-pitch", type=float, default=0.0, help="Autocorrelation pitch-profile loss weight (0 = off)")
+    ap.add_argument("--w-rms", type=float, default=0.0, help="Loudness (RMS) matching loss weight (0 = off)")
     ap.add_argument("--w-wss", type=float, default=0.0, help="WeSpeaker cosine loss weight (0 = off)")
     ap.add_argument("--w-utmos", type=float, default=0.0, help="UTMOS loss weight (negative MOS scale; 0 = off)")
     ap.add_argument("--perceptual-every", type=int, default=1, help="Apply WSS/UTMOS every N steps (1 = every step)")
@@ -259,7 +261,8 @@ def main() -> None:
             opt.load_state_dict(ck["optimizer_state_dict"])
         print(f"[resume] {args.resume} at step {ck.get('step')}", flush=True)
 
-    loss_fn = WaveformLoss(sample_rate=12000, w_l1=args.w_l1, w_mel=args.w_mel, w_stft=args.w_stft).to(dev)
+    loss_fn = WaveformLoss(sample_rate=12000, w_l1=args.w_l1, w_mel=args.w_mel,
+                           w_stft=args.w_stft, w_pitch=args.w_pitch, w_rms=args.w_rms).to(dev)
     perceptual = None
     if args.w_wss > 0 or args.w_utmos > 0:
         from training.perceptual import PerceptualLosses

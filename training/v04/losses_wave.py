@@ -92,6 +92,47 @@ class MultiScaleSTFTLoss(nn.Module):
         return total / max(used, 1)
 
 
+def _autocorr_profile(x: torch.Tensor, max_lag: int = 160, hop: int = 600) -> torch.Tensor:
+    """Frame autocorrelation profile for periodic structure / pitch.
+
+    For each non-overlapping chunk of ``hop`` samples, computes normalized
+    autocorrelation at lags 1..max_lag. Returns [B, n_frames, max_lag].
+    Real voiced speech has a strong peak at the pitch period; white noise does
+    not, so matching this profile is what teaches the model periodicity.
+    """
+    bsz, n = x.shape
+    n_frames = max(1, n // hop)
+    trimmed = x[:, : n_frames * hop].reshape(bsz, n_frames, hop)
+    trimmed = trimmed - trimmed.mean(dim=-1, keepdim=True)
+    norm = trimmed.pow(2).mean(dim=-1, keepdim=True).clamp(min=1e-8)
+    prof = []
+    for lag in range(1, max_lag + 1):
+        a = trimmed[..., : hop - lag]
+        b = trimmed[..., lag:]
+        prod = (a * b).mean(dim=-1) / norm.squeeze(-1)
+        prof.append(prod)
+    return torch.stack(prof, dim=-1)
+
+
+class PitchLoss(nn.Module):
+    """Autocorrelation-profile L1: rewards mismatched pitch/periodicity."""
+
+    def forward(self, fake: torch.Tensor, real: torch.Tensor) -> torch.Tensor:
+        n = min(fake.shape[-1], real.shape[-1])
+        if n < 600:
+            return fake.new_zeros(())
+        pf = _autocorr_profile(fake[..., :n])
+        pr = _autocorr_profile(real[..., :n])
+        return F.l1_loss(pf, pr)
+
+
+def rms_normalize(fake: torch.Tensor, real: torch.Tensor) -> torch.Tensor:
+    """Scale each fake utterance to the target's RMS (fixes 6x quietness)."""
+    rf = fake.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-6)
+    rr = real.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-6)
+    return fake * (rr / rf)
+
+
 class WaveformLoss(nn.Module):
     """L1 + mel + multi-scale STFT on [B, S] waveforms with optional mask."""
 
@@ -101,11 +142,15 @@ class WaveformLoss(nn.Module):
         w_l1: float = 1.0,
         w_mel: float = 15.0,
         w_stft: float = 1.0,
+        w_pitch: float = 0.0,
+        w_rms: float = 0.0,
     ):
         super().__init__()
         self.w_l1, self.w_mel, self.w_stft = float(w_l1), float(w_mel), float(w_stft)
+        self.w_pitch, self.w_rms = float(w_pitch), float(w_rms)
         self.mel = MelSpectrogramLoss(sample_rate=sample_rate)
         self.stft = MultiScaleSTFTLoss()
+        self.pitch = PitchLoss()
 
     def forward(self, fake: torch.Tensor, real: torch.Tensor, mask: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         n = min(fake.shape[-1], real.shape[-1])
@@ -125,5 +170,15 @@ class WaveformLoss(nn.Module):
             s = self.stft(fake, real)
             out["stft"] = s
             total = total + self.w_stft * s
+        if self.w_pitch > 0:
+            p = self.pitch(fake, real)
+            out["pitch"] = p
+            total = total + self.w_pitch * p
+        if self.w_rms > 0:
+            rf = fake.pow(2).mean(dim=-1).sqrt().clamp(min=1e-6)
+            rr = real.pow(2).mean(dim=-1).sqrt().clamp(min=1e-6)
+            rl = F.l1_loss(rf, rr)
+            out["rms"] = rl
+            total = total + self.w_rms * rl
         out["total"] = total
         return out
