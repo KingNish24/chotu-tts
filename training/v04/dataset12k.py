@@ -62,11 +62,18 @@ def load_manifest(path: str | Path) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def _ipa_via_binary(text: str, lang: str) -> str:
+    """espeak-ng IPA for the whole text.
+
+    espeak splits output into one line per clause at punctuation (`,` `.` `?`
+    `;`), so all lines must be joined — taking only the first line silently
+    drops everything after the first clause.
+    """
     out = subprocess.run(
         ["espeak-ng", "--ipa=3", "-q", "-v", lang, text],
         capture_output=True, text=True, timeout=60, check=False,
     )
-    return out.stdout.strip().splitlines()[0].strip() if out.stdout.strip() else ""
+    lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+    return " ".join(lines)
 
 
 def _ipa_via_uccharan(text: str, lang: str) -> str:
