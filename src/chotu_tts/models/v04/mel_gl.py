@@ -89,8 +89,8 @@ def griffin_lim_from_logmel(logmel: torch.Tensor, n_fft: int = N_FFT, hop: int =
         tm = tm[:, : mel2.shape[-1]]
         ratio = (torch.exp(tm).transpose(1, 2) / mel2).clamp(max=10.0)
         # Scale each frequency bin by the mel-ratio projected back.
-        # ratio [B,T,M], fb [M,F] -> scale [B,T,F] then transpose to [B,F,T].
-        scale = torch.matmul(ratio, fb).transpose(1, 2)
+        # ratio is [B,M,T]; fb is [M,F] -> scale = fb^T @ ratio = [B,F,T].
+        scale = torch.matmul(fb.t(), ratio)
         mag = mag * scale.clamp(0.1, 10.0).sqrt()
         angles = torch.angle(spec2)
     spec = torch.complex(mag * torch.cos(angles), mag * torch.sin(angles))
