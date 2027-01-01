@@ -190,7 +190,7 @@ def main() -> None:
     ap.add_argument("--w-wss", type=float, default=0.0, help="WeSpeaker cosine loss weight (0 = off)")
     ap.add_argument("--w-utmos", type=float, default=0.0, help="UTMOS loss weight (negative MOS scale; 0 = off)")
     ap.add_argument("--perceptual-every", type=int, default=1, help="Apply WSS/UTMOS every N steps (1 = every step)")
-    ap.add_argument("--wave-head", choices=["interp", "linear"], default="interp")
+    ap.add_argument("--wave-head", choices=["interp", "linear", "mel"], default="interp")
     ap.add_argument("--ola-factor", type=int, default=1)
     ap.add_argument("--num-speakers", type=int, default=1)
     ap.add_argument("--lang", default="en-us")
@@ -243,6 +243,8 @@ def main() -> None:
         "stress_fusion": args.stress_fusion,
     }
     model = ChotuV04Predictor(cfg).to(dev)
+    if args.init and args.wave_head == "mel":
+        args.init = None
     if args.init:
         ck = torch.load(args.init, map_location=dev, weights_only=False)
         missing, unexpected = model.load_state_dict(ck["pred_state_dict"], strict=False)
@@ -334,17 +336,34 @@ def main() -> None:
                     exp_enc, pos_feats, parts["dec_proj"],
                     parts["dec_film"].view(-1, model.dec_loops, 2, model.dec_dim),
                     dec_sk, dec_sv, f_mask=f_mask)
-                wav_pred = model.synthesize_waveform(frames)
-                n = min(wav_pred.shape[-1], batch["wav"].shape[-1])
-                sample_mask = f_mask.repeat_interleave(model.hop, dim=1)[:, :n]
-                if model.ola_factor > 1:
-                    # OLA output length is (T-1)*hop + win; align mask length accordingly.
-                    sample_mask = sample_mask[:, :n]
-                losses = loss_fn(wav_pred[:, :n], batch["wav"][:, :n], mask=sample_mask)
-                loss = losses["total"] + args.w_dur * 0.1 * dur_loss
-                log = {k: float(v.detach()) for k, v in losses.items()}
-                log["dur"] = float(dur_loss.detach())
-                if disc is not None:
+                if model.wave_head == "mel":
+                    # Mel target mode: model emits log-mel [B,T,80]; loss against
+                    # log-mel of the ground-truth waveform. No waveform in graph.
+                    from chotu_tts.models.v04.mel_gl import logmel as _logmel
+
+                    mel_pred = frames  # [B,T,n_mels] at n_fft 1024 hop 150
+                    gt_mel = _logmel(batch["wav"])
+                    n_m = min(mel_pred.shape[1], gt_mel.shape[1])
+                    mel_mask = f_mask[:, :n_m]
+                    l1 = ((mel_pred[:, :n_m] - gt_mel[:, :n_m]).abs() * mel_mask.unsqueeze(-1)).sum() / (
+                        mel_mask.sum().clamp(min=1.0) * mel_pred.shape[-1])
+                    loss = args.w_mel * l1 + args.w_dur * 0.1 * dur_loss
+                    log = {"mel_l1": float(l1.detach())}
+                    log["dur"] = float(dur_loss.detach())
+                    wav_pred = None
+                    n = None
+                else:
+                    wav_pred = model.synthesize_waveform(frames)
+                    n = min(wav_pred.shape[-1], batch["wav"].shape[-1])
+                    sample_mask = f_mask.repeat_interleave(model.hop, dim=1)[:, :n]
+                    if model.ola_factor > 1:
+                        # OLA output length is (T-1)*hop + win; align mask length accordingly.
+                        sample_mask = sample_mask[:, :n]
+                    losses = loss_fn(wav_pred[:, :n], batch["wav"][:, :n], mask=sample_mask)
+                    loss = losses["total"] + args.w_dur * 0.1 * dur_loss
+                    log = {k: float(v.detach()) for k, v in losses.items()}
+                    log["dur"] = float(dur_loss.detach())
+                if disc is not None and wav_pred is not None:
                     # Memory: disc on a 4800-sample slice only (full crop graph
                     # + disc graph OOMs the 2GB box).
                     gn = min(4800, n)

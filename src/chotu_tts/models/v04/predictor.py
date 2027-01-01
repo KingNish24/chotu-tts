@@ -504,15 +504,20 @@ class ChotuV04Predictor(nn.Module):
             lookahead=self.dec_lookahead,
             num_sinks=self.dec_sinks,
         )
-        self.frames_out = self.hop * self.ola_factor
-        self.wave_out = WaveformHead(
-            self.dec_dim,
-            self.frames_out,
-            mode=self.wave_head,
-            n_chunks=self.n_chunks,
-            chunk_in=self.chunk_in,
-            chunk_out=self.chunk_out,
-        )
+        self.n_mels = int(c.get("n_mels", 80))
+        if self.wave_head == "mel":
+            self.frames_out = self.n_mels
+            self.wave_out = nn.Linear(self.dec_dim, self.n_mels)
+        else:
+            self.frames_out = self.hop * self.ola_factor
+            self.wave_out = WaveformHead(
+                self.dec_dim,
+                self.frames_out,
+                mode=self.wave_head,
+                n_chunks=self.n_chunks,
+                chunk_in=self.chunk_in,
+                chunk_out=self.chunk_out,
+            )
 
         self._enc_sink_shape = (self.enc_loops, self.enc_heads, self.enc_sinks, self.enc_dim // self.enc_heads)
         self._dec_sink_shape = (self.dec_loops, self.dec_heads, self.dec_sinks, self.dec_dim // self.dec_heads)
@@ -715,8 +720,12 @@ class ChotuV04Predictor(nn.Module):
             f_mask=f_mask,
         )
 
-    def synthesize_waveform(self, frames: torch.Tensor) -> torch.Tensor:
-        """[B,T,frames_out] -> [B, S] at 12 kHz (raw concat or Hann OLA)."""
+    def synthesize_waveform(self, frames: torch.Tensor, gl_iters: int = 60) -> torch.Tensor:
+        """[B,T,frames_out] -> [B, S] at 12 kHz (raw concat, Hann OLA, or Griffin-Lim)."""
+        if self.wave_head == "mel":
+            from .mel_gl import griffin_lim_from_logmel
+
+            return griffin_lim_from_logmel(frames, n_iters=gl_iters)
         return chunk_interp_to_waveform(frames, hop=self.hop, ola_factor=self.ola_factor)
 
     def infer_single(
