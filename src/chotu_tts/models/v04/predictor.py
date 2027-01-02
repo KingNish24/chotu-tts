@@ -421,6 +421,66 @@ def seam_click_energy(wav: torch.Tensor, hop: int = HOP_12K, chunk_out: int = 30
     }
 
 
+class FlowTCN(nn.Module):
+    """Dilated TCN velocity network for conditional flow matching.
+
+    v_theta(x_t, t, mu) -> velocity with same shape as x_t ([B,T,frames_out]).
+    Inputs are concatenated along the channel dim: [x_t | mu | time-embed].
+    Depthwise-free: conv1d over the frame dim (causal), dilation 1..32.
+    """
+
+    def __init__(
+        self,
+        frames_out: int = 150,
+        cond_dim: int = 160,
+        hidden: int = 256,
+        kernel: int = 3,
+        dilations: tuple[int, ...] = (1, 2, 4, 8, 16, 32),
+        t_dim: int = 32,
+    ) -> None:
+        super().__init__()
+        self.frames_out = int(frames_out)
+        self.cond_dim = int(cond_dim)
+        self.hidden = int(hidden)
+        self.t_dim = int(t_dim)
+        self.t_emb = nn.Sequential(
+            nn.Linear(t_dim, hidden), nn.SiLU(), nn.Linear(hidden, hidden),
+        )
+        self.in_proj = nn.Linear(self.frames_out + self.cond_dim + hidden, hidden)
+        self.blocks = nn.ModuleList()
+        for d in dilations:
+            self.blocks.append(
+                nn.Conv1d(hidden, hidden, kernel, dilation=d, padding=0)
+            )
+        self._pads = [d * (kernel - 1) for d in dilations]
+        self.out_proj = nn.Linear(hidden, self.frames_out)
+
+    def _time_embed(self, t: torch.Tensor) -> torch.Tensor:
+        # sinusoidal embedding of scalar t in [0,1]
+        half = self.t_dim // 2
+        freq = torch.arange(half, device=t.device, dtype=t.dtype)
+        ang = t.unsqueeze(-1) * 100.0 * (1000.0 ** (-freq / max(half - 1, 1)))
+        emb = torch.cat([ang.sin(), ang.cos()], dim=-1)
+        if emb.shape[-1] < self.t_dim:
+            emb = torch.nn.functional.pad(emb, (0, self.t_dim - emb.shape[-1]))
+        return self.t_emb(emb)
+
+    def forward(self, x_t: torch.Tensor, mu: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        """x_t, mu: [B,T,C]; t: [B] scalars in [0,1]. Returns [B,T,frames_out]."""
+        te = self._time_embed(t)  # [B, hidden]
+        te = te.unsqueeze(1).expand(-1, x_t.shape[1], -1)  # [B,T,hidden]
+        h = torch.cat((x_t, mu, te), dim=-1)
+        h = self.in_proj(h).transpose(1, 2)  # [B,hidden,T]
+        for conv, pad in zip(self.blocks, self._pads):
+            h = h + conv(torch.nn.functional.pad(torch.nn.functional.silu(h), (pad, 0)))
+        return self.out_proj(h.transpose(1, 2))  # [B,T,frames_out]
+
+
+def flow_loss(v_pred: torch.Tensor, x1: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    """OT-CFM loss is computed inside flow_compute; placeholder kept for symmetry."""
+    return ((v_pred - x1) ** 2).mean()
+
+
 class ChotuV04Predictor(nn.Module):
     """Chotu v04 predictor: direct per-voice values, per-voice sinks, wave head."""
 
@@ -513,6 +573,15 @@ class ChotuV04Predictor(nn.Module):
             self.n_freq = int(c.get("n_fft", 1024)) // 2 + 1
             self.frames_out = 2 * self.n_freq
             self.wave_out = nn.Linear(self.dec_dim, self.frames_out)
+        elif self.wave_head == "flow":
+            # Flow-matching decoder: TCN predicts velocity from (x_t, mu, t).
+            self.frames_out = self.hop * self.ola_factor
+            self.flow_tcn = FlowTCN(
+                frames_out=self.frames_out,
+                cond_dim=self.dec_dim,
+                hidden=int(c.get("flow_hidden", 256)),
+            )
+            self.wave_out = None
         else:
             self.frames_out = self.hop * self.ola_factor
             self.wave_out = WaveformHead(
@@ -691,6 +760,9 @@ class ChotuV04Predictor(nn.Module):
         if f_mask is not None:
             h = h * f_mask.unsqueeze(-1)
         h = self.decoder(h, sink_k=sink_k, sink_v=sink_v, mask=f_mask, film=dec_film)
+        if self.wave_head == "flow":
+            # For flow: return the conditioning μ (decoder hidden) as 'frames'.
+            return h, h
         return self.wave_out(h), h
 
     def decode_frames_voice(
@@ -725,8 +797,22 @@ class ChotuV04Predictor(nn.Module):
             f_mask=f_mask,
         )
 
-    def synthesize_waveform(self, frames: torch.Tensor, gl_iters: int = 60) -> torch.Tensor:
-        """[B,T,frames_out] -> [B, S] at 12 kHz (raw concat, Hann OLA, or Griffin-Lim)."""
+    def sample_flow(self, mu: torch.Tensor, n_steps: int = 8, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Euler ODE sampling of the flow: returns [B,T,frames_out] (waveform frames)."""
+        bsz, t_len, _ = mu.shape
+        x = torch.randn(bsz, t_len, self.frames_out, device=mu.device, dtype=mu.dtype)
+        dt = 1.0 / max(int(n_steps), 1)
+        for i in range(int(n_steps)):
+            tt = torch.full((bsz,), dt * i, device=mu.device, dtype=mu.dtype)
+            v = self.flow_tcn(x, mu, tt)
+            x = x + dt * v
+        if mask is not None:
+            x = x * mask.unsqueeze(-1)
+        return x
+
+    def synthesize_waveform(self, frames: torch.Tensor, gl_iters: int = 60,
+                            flow_steps: int = 8, flow_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """[B,T,C] frames -> [B, S] at 12 kHz (raw concat, Hann OLA, Griffin-Lim or flow)."""
         if self.wave_head == "mel":
             from .mel_gl import griffin_lim_from_logmel
 
@@ -735,6 +821,8 @@ class ChotuV04Predictor(nn.Module):
             from .mel_gl import istft_from_complex
 
             return istft_from_complex(frames)
+        if self.wave_head == "flow":
+            frames = self.sample_flow(frames, n_steps=flow_steps, mask=flow_mask)
         return chunk_interp_to_waveform(frames, hop=self.hop, ola_factor=self.ola_factor)
 
     def infer_single(

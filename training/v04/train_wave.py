@@ -190,7 +190,7 @@ def main() -> None:
     ap.add_argument("--w-wss", type=float, default=0.0, help="WeSpeaker cosine loss weight (0 = off)")
     ap.add_argument("--w-utmos", type=float, default=0.0, help="UTMOS loss weight (negative MOS scale; 0 = off)")
     ap.add_argument("--perceptual-every", type=int, default=1, help="Apply WSS/UTMOS every N steps (1 = every step)")
-    ap.add_argument("--wave-head", choices=["interp", "linear", "mel", "stft"], default="interp")
+    ap.add_argument("--wave-head", choices=["interp", "linear", "mel", "stft", "flow"], default="interp")
     ap.add_argument("--ola-factor", type=int, default=1)
     ap.add_argument("--num-speakers", type=int, default=1)
     ap.add_argument("--lang", default="en-us")
@@ -349,6 +349,31 @@ def main() -> None:
                         mel_mask.sum().clamp(min=1.0) * mel_pred.shape[-1])
                     loss = args.w_mel * l1 + args.w_dur * 0.1 * dur_loss
                     log = {"mel_l1": float(l1.detach())}
+                    log["dur"] = float(dur_loss.detach())
+                    wav_pred = None
+                    n = None
+                elif model.wave_head == "flow":
+                    # OT-CFM: straight path from gaussian to the target waveform
+                    # frames. Target x1 is the ground-truth waveform reshaped to
+                    # [B,T,frames_out].
+                    x1 = batch["wav"][:, : max_t * model.hop].reshape(
+                        batch["wav"].shape[0], -1, model.hop * model.ola_factor
+                    )[:, :max_t]
+                    n_t = min(x1.shape[1], max_t)
+                    x1 = x1[:, :n_t]
+                    fmask = f_mask[:, :n_t]
+                    sigma_min = 1e-4
+                    tt = torch.rand(x1.shape[0], device=dev, dtype=x1.dtype)
+                    eps = torch.randn_like(x1)
+                    t4 = tt.view(-1, 1, 1)
+                    xt = (1 - (1 - sigma_min) * t4) * eps + t4 * x1
+                    ut = x1 - (1 - sigma_min) * eps
+                    v = model.flow_tcn(xt, frames, tt)
+                    # masked MSE
+                    diff = ((v - ut) ** 2) * fmask.unsqueeze(-1)
+                    cfm = diff.sum() / (fmask.sum().clamp(min=1.0) * v.shape[-1])
+                    loss = cfm + args.w_dur * 0.1 * dur_loss
+                    log = {"cfm": float(cfm.detach())}
                     log["dur"] = float(dur_loss.detach())
                     wav_pred = None
                     n = None
