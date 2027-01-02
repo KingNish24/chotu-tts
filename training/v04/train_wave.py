@@ -360,12 +360,28 @@ def main() -> None:
                     n_t = min(frames.shape[1], gt_stft.shape[1])
                     fmask = f_mask[:, :n_t]
                     tgt = gt_stft[:, :n_t]
-                    # Weight magnitude-rich bins via log-magnitude normalisation
-                    # to avoid the model ignoring small bins.
-                    L = ((frames[:, :n_t] - tgt).abs() * fmask.unsqueeze(-1)).sum() / (
-                        fmask.sum().clamp(min=1.0) * frames.shape[-1])
-                    loss = args.w_mel * L + args.w_dur * 0.1 * dur_loss
-                    log = {"stft_l1": float(L.detach())}
+                    nf = frames.shape[-1] // 2
+                    # Raw L1 on real+imag collapses to predicting zeros (trivial
+                    # min because most bins are tiny). Use log-magnitude + unit
+                    # phase (cos/sin) loss instead.
+                    def _split(x):
+                        return x[..., :nf], x[..., nf:]
+                    pre, pim = _split(frames[:, :n_t])
+                    gre, gim = _split(tgt)
+                    pmag = (pre.pow(2) + pim.pow(2)).add(1e-10).sqrt()
+                    gmag = (gre.pow(2) + gim.pow(2)).add(1e-10).sqrt()
+                    log_l = (torch.log(pmag) - torch.log(gmag)).abs()
+                    pcos = pre / pmag
+                    psin = pim / pmag
+                    gcos = gre / gmag
+                    gsin = gim / gmag
+                    phase_l = (pcos - gcos).abs() + (psin - gsin).abs()
+                    denom = fmask.sum().clamp(min=1.0)
+                    log_l = (log_l.sum(-1) * fmask).sum() / denom
+                    phase_l = (phase_l.sum(-1) * fmask).sum() / denom
+                    L = log_l
+                    loss = args.w_mel * (log_l + phase_l) + args.w_dur * 0.1 * dur_loss
+                    log = {"logmag": float(log_l.detach()), "phase": float(phase_l.detach())}
                     log["dur"] = float(dur_loss.detach())
                     wav_pred = None
                     n = None
